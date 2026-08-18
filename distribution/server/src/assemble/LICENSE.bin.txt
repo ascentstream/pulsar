@@ -288,7 +288,7 @@ The Apache Software License, Version 2.0
     - commons-codec-commons-codec-1.23.0.jar
     - commons-io-commons-io-2.22.0.jar
     - commons-logging-commons-logging-1.4.0.jar
-    - org.apache.commons-commons-collections4-4.5.0.jar
+    - org.apache.commons-commons-collections4-4.6.0.jar
     - org.apache.commons-commons-compress-1.28.0.jar
     - org.apache.commons-commons-configuration2-2.15.1.jar
     - org.apache.commons-commons-lang3-3.19.0.jar
