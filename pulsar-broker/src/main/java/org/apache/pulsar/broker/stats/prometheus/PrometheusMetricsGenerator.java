@@ -47,6 +47,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.function.BooleanSupplier;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 import lombok.extern.slf4j.Slf4j;
@@ -299,10 +300,10 @@ public class PrometheusMetricsGenerator implements AutoCloseable {
     }
 
     private final PulsarService pulsar;
-    private final boolean includeTopicMetrics;
-    private final boolean includeConsumerMetrics;
-    private final boolean includeProducerMetrics;
-    private final boolean splitTopicAndPartitionIndexLabel;
+    private final BooleanSupplier includeTopicMetrics;
+    private final BooleanSupplier includeConsumerMetrics;
+    private final BooleanSupplier includeProducerMetrics;
+    private final BooleanSupplier splitTopicAndPartitionIndexLabel;
     private final Clock clock;
 
     private volatile int initialBufferSize = DEFAULT_INITIAL_BUFFER_SIZE;
@@ -310,6 +311,20 @@ public class PrometheusMetricsGenerator implements AutoCloseable {
     public PrometheusMetricsGenerator(PulsarService pulsar, boolean includeTopicMetrics,
                                       boolean includeConsumerMetrics, boolean includeProducerMetrics,
                                       boolean splitTopicAndPartitionIndexLabel, Clock clock) {
+        this(pulsar, () -> includeTopicMetrics, () -> includeConsumerMetrics, () -> includeProducerMetrics,
+                () -> splitTopicAndPartitionIndexLabel, clock);
+    }
+
+    public PrometheusMetricsGenerator(PulsarService pulsar, Clock clock) {
+        this(pulsar, pulsar.getConfiguration()::isExposeTopicLevelMetricsInPrometheus,
+                pulsar.getConfiguration()::isExposeConsumerLevelMetricsInPrometheus,
+                pulsar.getConfiguration()::isExposeProducerLevelMetricsInPrometheus,
+                pulsar.getConfiguration()::isSplitTopicAndPartitionLabelInPrometheus, clock);
+    }
+
+    private PrometheusMetricsGenerator(PulsarService pulsar, BooleanSupplier includeTopicMetrics,
+                                       BooleanSupplier includeConsumerMetrics, BooleanSupplier includeProducerMetrics,
+                                       BooleanSupplier splitTopicAndPartitionIndexLabel, Clock clock) {
         this.pulsar = pulsar;
         this.includeTopicMetrics = includeTopicMetrics;
         this.includeConsumerMetrics = includeConsumerMetrics;
@@ -331,15 +346,17 @@ public class PrometheusMetricsGenerator implements AutoCloseable {
             pulsar.getBrokerService().collectRequestFrameMemoryMetrics((name, value) ->
                     metricStreams.writeSample(name, value, "cluster", cluster, "pulsar_cluster", cluster));
 
-            NamespaceStatsAggregator.generate(pulsar, includeTopicMetrics, includeConsumerMetrics,
-                    includeProducerMetrics, splitTopicAndPartitionIndexLabel, metricStreams);
+            boolean exportTopicMetrics = includeTopicMetrics.getAsBoolean();
+            NamespaceStatsAggregator.generate(pulsar, exportTopicMetrics, includeConsumerMetrics.getAsBoolean(),
+                    includeProducerMetrics.getAsBoolean(), splitTopicAndPartitionIndexLabel.getAsBoolean(),
+                    metricStreams);
 
             if (pulsar.getWorkerServiceOpt().isPresent()) {
                 pulsar.getWorkerService().generateFunctionsStats(stream);
             }
 
             if (pulsar.getConfiguration().isTransactionCoordinatorEnabled()) {
-                TransactionAggregator.generate(pulsar, metricStreams, includeTopicMetrics);
+                TransactionAggregator.generate(pulsar, metricStreams, exportTopicMetrics);
             }
 
             metricStreams.flushAllToStream(stream);
