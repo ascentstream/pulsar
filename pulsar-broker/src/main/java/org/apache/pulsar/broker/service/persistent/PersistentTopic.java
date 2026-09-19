@@ -323,7 +323,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private final TopicTransactionBuffer.MaxReadPositionCallBack maxReadPositionCallBack =
             (oldPosition, newPosition) -> updateMaxReadPositionMovedForwardTimestamp();
 
-    // Record the last time max read position is moved forward, unless it's a marker message.
+    // Record the last time max read position moved forward while replicated-subscription snapshots are active.
+    // Controller creation seeds this timestamp so that data published before activation is included in a snapshot.
     @Getter
     private volatile long lastMaxReadPositionMovedForwardTimestamp = 0;
 
@@ -862,9 +863,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         if (!maxReadPositionMovedForward) {
             maxReadPositionMovedForward = true;
         }
-        // Fork semantics: the timestamp tracks any forward move of the max read position, whether or
-        // not a replicated-subscriptions controller is active (the fork's delay-delivery and stats
-        // paths read it for ordinary topics too).
+        if (replicatedSubscriptionsController.isEmpty()) {
+            return;
+        }
         lastMaxReadPositionMovedForwardTimestamp = Clock.systemUTC().millis();
     }
 
