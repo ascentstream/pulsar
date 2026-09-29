@@ -2576,7 +2576,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     private CompletableFuture<Void> checkShadowReplication() {
         final var configuredShadowTopics = CollectionUtils.emptyIfNull(shadowTopics);
-        if (configuredShadowTopics.isEmpty() && shadowReplicators.isEmpty()) {
+        if (!brokerService.pulsar().getConfiguration().isEnableShadowTopics()
+                || (configuredShadowTopics.isEmpty() && shadowReplicators.isEmpty())) {
             return CompletableFuture.completedFuture(null);
         }
         int newMessageTTLInSeconds = topicPolicies.getMessageTTLInSeconds().get();

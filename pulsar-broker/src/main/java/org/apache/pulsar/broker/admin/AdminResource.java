@@ -662,6 +662,7 @@ public abstract class AdminResource extends PulsarWebResource {
             return;
         }
         validateNamespaceOperationAsync(topicName.getNamespaceObject(), NamespaceOperation.CREATE_TOPIC)
+                .thenCompose(__ -> validateShadowTopicPropertiesAsync(properties))
                 .thenCompose((__) -> getNamespacePoliciesAsync(namespaceName).exceptionally(ex -> {
                     Throwable unwrapped = FutureUtil.unwrapCompletionException(ex);
                     if (unwrapped instanceof RestException re) {
