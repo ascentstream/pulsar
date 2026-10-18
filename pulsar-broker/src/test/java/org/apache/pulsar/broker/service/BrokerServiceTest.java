@@ -104,7 +104,6 @@ import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.PulsarMetadataEventSynchronizer.State;
-import org.apache.pulsar.broker.service.TopicLoadingContext.TopicLoadingStage;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentReplicator;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -186,22 +185,25 @@ public class BrokerServiceTest extends BrokerTestBase {
                 .topicFuture(new CompletableFuture<>()).build();
         assertEquals(context.getTopicLoadTimeoutReason(), TopicLoadFailureReason.TIMEOUT);
 
-        assertTimeoutReason(context, TopicLoadingStage.NAMESPACE_POLICIES,
+        assertTimeoutReason(context, TopicLoadingTracePoints.NAMESPACE_POLICIES,
                 TopicLoadFailureReason.TIMEOUT_LOAD_NAMESPACE_POLICIES);
-        assertTimeoutReason(context, TopicLoadingStage.TOPIC_POLICIES,
+        assertTimeoutReason(context, TopicLoadingTracePoints.LOCAL_TOPIC_POLICIES,
                 TopicLoadFailureReason.TIMEOUT_LOAD_TOPIC_POLICIES);
-        assertTimeoutReason(context, TopicLoadingStage.OPEN_ML, TopicLoadFailureReason.TIMEOUT_LOAD_ML);
-        assertTimeoutReason(context, TopicLoadingStage.INITIALIZE, TopicLoadFailureReason.TIMEOUT_INIT);
-        assertTimeoutReason(context, TopicLoadingStage.PRE_CREATE_COMPACTED_SUB, TopicLoadFailureReason.TIMEOUT_INIT);
-        assertTimeoutReason(context, TopicLoadingStage.REPLICATION, TopicLoadFailureReason.TIMEOUT_INIT);
-        assertTimeoutReason(context, TopicLoadingStage.DEDUPLICATION, TopicLoadFailureReason.TIMEOUT_DEDUP);
+        assertTimeoutReason(context, TopicLoadingTracePoints.GLOBAL_TOPIC_POLICIES,
+                TopicLoadFailureReason.TIMEOUT_LOAD_TOPIC_POLICIES);
+        assertTimeoutReason(context, TopicLoadingTracePoints.LOCAL_POLICIES,
+                TopicLoadFailureReason.TIMEOUT_LOAD_NAMESPACE_POLICIES);
+        assertTimeoutReason(context, TopicLoadingTracePoints.OPEN_ML, TopicLoadFailureReason.TIMEOUT_LOAD_ML);
+        assertTimeoutReason(context, TopicLoadingTracePoints.INIT, TopicLoadFailureReason.TIMEOUT_INIT);
+        assertTimeoutReason(context, TopicLoadingTracePoints.PRE_CREATE_COMPACTED_SUB,
+                TopicLoadFailureReason.TIMEOUT_INIT);
+        assertTimeoutReason(context, TopicLoadingTracePoints.REPLICATION, TopicLoadFailureReason.TIMEOUT_INIT);
+        assertTimeoutReason(context, TopicLoadingTracePoints.DEDUPLICATION, TopicLoadFailureReason.TIMEOUT_DEDUP);
 
-        context.start(TopicLoadingStage.INITIALIZE);
-        assertTimeoutReason(context, TopicLoadingStage.NAMESPACE_POLICIES,
+        assertTimeoutReasonWithPendingInit(TopicLoadingTracePoints.NAMESPACE_POLICIES,
                 TopicLoadFailureReason.TIMEOUT_LOAD_NAMESPACE_POLICIES);
-        assertTimeoutReason(context, TopicLoadingStage.TOPIC_POLICIES,
+        assertTimeoutReasonWithPendingInit(TopicLoadingTracePoints.LOCAL_TOPIC_POLICIES,
                 TopicLoadFailureReason.TIMEOUT_LOAD_TOPIC_POLICIES);
-        context.finish(TopicLoadingStage.INITIALIZE);
     }
 
     @Test
@@ -451,12 +453,124 @@ public class BrokerServiceTest extends BrokerTestBase {
         }
     }
 
-    private void assertTimeoutReason(TopicLoadingContext context, TopicLoadingStage stage,
+    @Test
+    public void testTopicLoadFailureReasonIsTraced() {
+        TopicLoadingContext context = TopicLoadingContext.builder()
+                .topicName(TopicName.get("persistent://public/default/test")).createIfMissing(true)
+                .topicFuture(new CompletableFuture<>()).build();
+        CompletableFuture<Void> future = new CompletableFuture<>();
+
+        context.trace(TopicLoadingTracePoints.NAMESPACE_POLICIES, future);
+        future.completeExceptionally(new RuntimeException());
+
+        assertEquals(context.getTopicLoadFailureReason(), TopicLoadFailureReason.FAILED_LOAD_NAMESPACE_POLICIES);
+    }
+
+    @Test
+    public void testCloseRecordsTimeoutTime() {
+        TopicLoadingContext timeoutContext = TopicLoadingContext.builder()
+                .topicName(TopicName.get("persistent://public/default/test-timeout")).createIfMissing(true)
+                .topicFuture(new CompletableFuture<>()).build();
+        timeoutContext.close(true);
+        assertTrue(timeoutContext.isClosed());
+        assertNotNull(timeoutContext.getTimeoutTimeInMillis());
+        assertFalse(timeoutContext.getSnapshot().isSuccess());
+        assertTrue(timeoutContext.getSnapshot().getDescription().contains("state: failure"));
+        assertTrue(timeoutContext.getSnapshot().getDescription().contains("timeout timestamp:"));
+
+        TopicLoadingContext successfulContext = TopicLoadingContext.builder()
+                .topicName(TopicName.get("persistent://public/default/test-success")).createIfMissing(true)
+                .topicFuture(new CompletableFuture<>()).build();
+        successfulContext.close(false);
+        assertTrue(successfulContext.isClosed());
+        assertNull(successfulContext.getTimeoutTimeInMillis());
+    }
+
+    @Test
+    public void testTimeoutSnapshotIncludesFailureStateAndPendingSteps() {
+        TopicLoadingContext context = TopicLoadingContext.builder()
+                .topicName(TopicName.get("persistent://public/default/test-timeout")).createIfMissing(true)
+                .topicFuture(new CompletableFuture<>()).build();
+        CompletableFuture<Void> pendingFuture = new CompletableFuture<>();
+        context.trace(TopicLoadingTracePoints.NAMESPACE_POLICIES, pendingFuture);
+
+        // This is the same order used by the topic-future completion observer before it emits the timeout log.
+        context.close(true);
+        var snapshot = context.getSnapshot();
+
+        assertFalse(snapshot.isCompleted());
+        assertFalse(snapshot.isSuccess());
+        assertTrue(snapshot.getDescription().contains("state: failure"));
+        assertTrue(snapshot.getDescription().contains("pending steps: " + TopicLoadingTracePoints.NAMESPACE_POLICIES));
+        assertTrue(snapshot.getDescription().contains("timeout timestamp:"));
+
+        pendingFuture.complete(null);
+    }
+
+    @Test
+    public void testConcurrentPolicyLoadFailureReasonUsesFirstPendingReason() {
+        TopicLoadingContext context = TopicLoadingContext.builder()
+                .topicName(TopicName.get("persistent://public/default/test")).createIfMissing(true)
+                .topicFuture(new CompletableFuture<>()).build();
+        CompletableFuture<Void> namespacePolicies = new CompletableFuture<>();
+        CompletableFuture<Void> topicPolicies = new CompletableFuture<>();
+
+        context.trace(TopicLoadingTracePoints.NAMESPACE_POLICIES, namespacePolicies);
+        context.trace(TopicLoadingTracePoints.LOCAL_TOPIC_POLICIES, topicPolicies);
+        namespacePolicies.completeExceptionally(new RuntimeException("failure"));
+
+        assertEquals(context.getTopicLoadFailureReason(), TopicLoadFailureReason.FAILED_LOAD_NAMESPACE_POLICIES);
+    }
+
+    @Test
+    public void testCompletedFailureIsAttributedToItsTracePoint() {
+        TopicLoadingContext context = TopicLoadingContext.builder()
+                .topicName(TopicName.get("persistent://public/default/test")).createIfMissing(true)
+                .topicFuture(new CompletableFuture<>()).build();
+        CompletableFuture<Void> namespacePolicies = new CompletableFuture<>();
+
+        context.trace(TopicLoadingTracePoints.NAMESPACE_POLICIES, namespacePolicies);
+        context.trace(TopicLoadingTracePoints.OWNERSHIP,
+                CompletableFuture.failedFuture(new RuntimeException("failure")));
+
+        assertEquals(context.getTopicLoadFailureReason(), TopicLoadFailureReason.FAILED_CHECK_OWNERSHIP);
+    }
+
+    @Test
+    public void testNonStageTraceIsPending() {
+        TopicLoadingContext context = TopicLoadingContext.builder()
+                .topicName(TopicName.get("persistent://public/default/test")).createIfMissing(true)
+                .topicFuture(new CompletableFuture<>()).build();
+        CompletableFuture<Void> future = new CompletableFuture<>();
+
+        context.trace(TopicLoadingTracePoints.OWNERSHIP, future);
+        assertTrue(context.isTracePending(TopicLoadingTracePoints.OWNERSHIP));
+
+        future.complete(null);
+        assertFalse(context.isTracePending(TopicLoadingTracePoints.OWNERSHIP));
+    }
+
+    private void assertTimeoutReason(TopicLoadingContext context, String stage,
                                      TopicLoadFailureReason expected) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         context.trace(stage, future);
         assertEquals(context.getTopicLoadTimeoutReason(), expected);
         future.complete(null);
+    }
+
+    private void assertTimeoutReasonWithPendingInit(String stage, TopicLoadFailureReason expected) {
+        TopicLoadingContext context = TopicLoadingContext.builder()
+                .topicName(TopicName.get("persistent://public/default/test")).createIfMissing(true)
+                .topicFuture(new CompletableFuture<>()).build();
+        final var initTracePoint = context.startTrace(TopicLoadingTracePoints.INIT);
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        context.trace(stage, future);
+
+        context.close(true);
+        assertEquals(context.getTopicLoadTimeoutReason(), expected);
+
+        future.complete(null);
+        context.finishTrace(initTracePoint, null);
     }
 
     @BeforeClass

@@ -508,6 +508,7 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
             return;
         }
 
+        long startTimeOfCreation = System.currentTimeMillis();
         // Ensure only one managed ledger is created and initialized. Do not run initialization under the map lock.
         if (ledgerFuture == newFuture) {
             CompletableFuture<ManagedLedgerImpl> future = newFuture;
@@ -544,7 +545,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                                             "Managed ledger initialization was abandoned"));
                                     return;
                                 }
-                                log.info("[{}] Successfully initialize managed ledger", name);
+                                log.info("[{}] Successfully initialize managed ledger within {} ms", name,
+                                        System.currentTimeMillis() - startTimeOfCreation);
                                 // May need to update the cursor position and wait them finished
                                 newledger.maybeUpdateCursorBeforeTrimmingConsumedLedger().whenComplete((__, ex) -> {
                                     // ignore ex since it is handled in maybeUpdateCursorBeforeTrimmingConsumedLedger

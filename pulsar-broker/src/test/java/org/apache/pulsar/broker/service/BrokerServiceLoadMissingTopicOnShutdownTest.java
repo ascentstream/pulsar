@@ -23,8 +23,8 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.BrokerTestUtil;
-import org.apache.pulsar.broker.service.TopicLoadingContext.TopicLoadingStage;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.util.LatencyTracer.TracePoint;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -55,11 +55,11 @@ public class BrokerServiceLoadMissingTopicOnShutdownTest extends BrokerTestBase 
         // down in the last step before the managed ledger is opened, so that the open fails after the shutdown.
         TopicLoadingContext context = new TopicLoadingContext(topicName, false, topicFuture, null, null, null) {
             @Override
-            public void start(TopicLoadingStage stage) {
-                if (stage == TopicLoadingStage.OPEN_ML) {
+            public TracePoint startTrace(String action) {
+                if (TopicLoadingTracePoints.OPEN_ML.equals(action)) {
                     pulsar.getExecutor().shutdown();
                 }
-                super.start(stage);
+                return super.startTrace(action);
             }
         };
 
