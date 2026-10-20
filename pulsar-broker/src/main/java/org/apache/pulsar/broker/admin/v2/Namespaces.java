@@ -137,7 +137,7 @@ public class Namespaces extends NamespacesBase {
                 .thenApply(topics -> filterSystemTopic(topics, includeSystemTopic))
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And4xxException(ex)) {
+                    if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                         log.error("Failed to get topics list for namespace {}", namespaceName, ex);
                     }
                     resumeAsyncResponseExceptionally(response, ex);

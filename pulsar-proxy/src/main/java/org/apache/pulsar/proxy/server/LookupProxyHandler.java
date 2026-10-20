@@ -57,6 +57,7 @@ import org.apache.pulsar.common.protocol.schema.BytesSchemaVersion;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
+import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterUtil;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.netty.NettyChannelUtil;
 import org.apache.pulsar.policies.data.loadbalancer.ServiceLookupData;
@@ -420,7 +421,7 @@ public class LookupProxyHandler {
                                         log.warn("[{}] Failed to get TopicsOfNamespace {}: {}", clientAddress,
                                                 namespaceName, t.getMessage());
                                         listSizeHolder.resetIfInitializing();
-                                        writeAndFlush(Commands.newError(clientRequestId, getServerError(t),
+                                        writeAndFlush(Commands.newError(clientRequestId, getTopicListServerError(t),
                                                 t.getMessage()));
                                         return CompletableFuture.completedFuture(null);
                                     }
@@ -432,21 +433,22 @@ public class LookupProxyHandler {
                                             permits -> handleWritingGetTopicsResponse(clientRequestId, r,
                                                     isPermitRequestCancelled),
                                             t2 -> {
-                                                log.warn("[{}] Failed to acquire actual heap memory permits for "
-                                                        + "GetTopicsOfNamespace: {}", clientAddress,
-                                                        t2.getMessage());
-                                                writeAndFlush(Commands.newError(clientRequestId,
-                                                        ServerError.TooManyRequests,
-                                                        "Failed due to heap memory limit exceeded"));
+                                                if (!isTopicListRequestCancelled(t2,
+                                                        "Failed to acquire actual heap memory permits for "
+                                                                + "GetTopicsOfNamespace")) {
+                                                    writeTopicListPermitsError(clientRequestId, t2, true, "heap");
+                                                }
                                                 return CompletableFuture.completedFuture(null);
                                             });
                                 });
                     }, t -> {
+                        // The request to the broker is only built once the permits are granted, so there is
+                        // nothing to release here.
                         listSizeHolder.resetIfInitializing();
-                        log.warn("[{}] Failed to acquire initial heap memory permits for GetTopicsOfNamespace: {}",
-                                clientAddress, t.getMessage());
-                        writeAndFlush(Commands.newError(clientRequestId, ServerError.TooManyRequests,
-                                "Failed due to heap memory limit exceeded"));
+                        if (!isTopicListRequestCancelled(t,
+                                "Failed to acquire initial heap memory permits for GetTopicsOfNamespace")) {
+                            writeTopicListPermitsError(clientRequestId, t, listSizeHolder.isMeasured(), "heap");
+                        }
                         return CompletableFuture.completedFuture(CompletableFuture.completedFuture(null));
                     }))
                 // Release the initial heap permit when the resize is queued so earlier waiters can proceed.
@@ -468,12 +470,47 @@ public class LookupProxyHandler {
                 r.isChanged(), clientRequestId);
         return acquireDirectMemoryPermitsAndWriteAndFlush(proxyConnection.ctx(), maxTopicListInFlightLimiter,
                 isCancelled, responseCommand, t -> {
-                    log.warn("[{}] Failed to acquire actual direct memory permits for GetTopicsOfNamespace: {}",
-                            clientAddress, t.getMessage());
-                    writeAndFlush(Commands.newError(clientRequestId, ServerError.TooManyRequests,
-                            "Failed due to direct memory limit exceeded"));
+                    if (!isTopicListRequestCancelled(t,
+                            "Failed to acquire actual direct memory permits for GetTopicsOfNamespace")) {
+                        writeTopicListPermitsError(clientRequestId, t, true, "direct");
+                    }
                     return CompletableFuture.completedFuture(null);
                 });
+    }
+
+    /**
+     * Responds to a GetTopicsOfNamespace request that couldn't acquire topic list memory permits. A topic list that
+     * has been measured to be larger than the limit gets a non-retriable error, since a retry fails the same way
+     * until the list is measured again. A permit timeout or a full queue, or an estimate larger than the limit for
+     * a topic list that hasn't been measured, gets {@link ServerError#TooManyRequests}, which the client retries.
+     */
+    private void writeTopicListPermitsError(long clientRequestId, Throwable t, boolean topicListMeasured,
+                                            String memoryType) {
+        if (topicListMeasured && AsyncDualMemoryLimiterUtil.isPermitAcquireLimitExceeded(t)) {
+            writeAndFlush(Commands.newError(clientRequestId, ServerError.NotAllowedError,
+                    "Failed since the topic list is larger than the topic list " + memoryType + " memory limit"));
+        } else {
+            writeAndFlush(Commands.newError(clientRequestId, ServerError.TooManyRequests,
+                    "Failed due to " + memoryType + " memory limit exceeded"));
+        }
+    }
+
+    /**
+     * Logs a failure to acquire topic list memory permits. A request that was cancelled, because the client
+     * connection was closed, is logged at debug level, since there is no client to respond to.
+     *
+     * @return true if the request was cancelled and no error response should be sent
+     */
+    private boolean isTopicListRequestCancelled(Throwable t, String failureMessage) {
+        if (AsyncDualMemoryLimiterUtil.isPermitAcquireCancelled(t)) {
+            if (log.isDebugEnabled()) {
+                log.debug("[{}] GetTopicsOfNamespace was cancelled since the client connection was closed",
+                        clientAddress);
+            }
+            return true;
+        }
+        log.warn("[{}] {}: {}", clientAddress, failureMessage, t.getMessage());
+        return false;
     }
 
     public void handleGetSchema(CommandGetSchema commandGetSchema) {
