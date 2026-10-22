@@ -356,6 +356,8 @@ public class BrokerService implements Closeable {
 
     private final TopicEventsDispatcher topicEventsDispatcher;
     private volatile boolean unloaded = false;
+    // set when the broker starts shutting down, so that topic loads waiting for a permit are failed
+    private volatile boolean pendingTopicLoadsRejected = false;
 
     public BrokerService(PulsarService pulsar, EventLoopGroup eventLoopGroup) throws Exception {
         this.pulsar = pulsar;
@@ -1057,6 +1059,9 @@ public class BrokerService implements Closeable {
         if (unloaded) {
             return;
         }
+        // unloading a bundle waits for the topic futures cached for it, including the ones of the topic loads that
+        // wait for a permit, which could otherwise only complete when the topic load times out
+        rejectPendingTopicLoads();
         try {
             log.info("Unloading namespace-bundles...");
             // make broker-node unavailable from the cluster
@@ -1986,6 +1991,10 @@ public class BrokerService implements Closeable {
                         if (log.isDebugEnabled()) {
                             log.debug("topic-loading for {} added into pending queue", topic);
                         }
+                        if (pendingTopicLoadsRejected) {
+                            // the broker started shutting down concurrently, after the queue had been drained
+                            failPendingTopicLoads();
+                        }
                     }
                 }).exceptionally(ex -> {
                     failTopicFuture(topic, topicFuture, ex);
@@ -2124,6 +2133,18 @@ public class BrokerService implements Closeable {
                 managedLedgerConfig.setShadowSourceName(TopicName.get(shadowSource).getPersistenceNamingEncoding());
             }
 
+            if (topicFuture.isDone()) {
+                // The load has timed out: opening, and so recovering, the managed ledger now would only be
+                // followed by closing it again. The timed-out future stays cached until the pending load
+                // actions finish, so remove it here to let a new load start.
+                if (log.isDebugEnabled()) {
+                    log.debug(
+                            "[{}] Skip opening the managed ledger since the topic load has already completed"
+                                    + " (latency: {})", topic, context.getLatency().description());
+                }
+                pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+                return null;
+            }
             TopicEventBuilder createEventBuild;
             if (createIfMissing && !exists) {
                 createEventBuild = topicEventsDispatcher.newEvent(topic, TopicEvent.CREATE)
@@ -3772,12 +3793,15 @@ public class BrokerService implements Closeable {
      * permit if it was successful to acquire it.
      */
     private void createPendingLoadTopic() {
-        TopicLoadingContext pendingTopic = pendingTopicLoadingQueue.poll();
+        if (pendingTopicLoadsRejected) {
+            failPendingTopicLoads();
+            return;
+        }
+        TopicLoadingContext pendingTopic = pollPendingTopicLoad();
         if (pendingTopic == null) {
             return;
         }
 
-        pendingTopic.trace("queued");
         final String topic = pendingTopic.getTopicName().toString();
         // ServiceUnitNotReadyException is classified as bundle_unloading when the topic future completes.
         trackTopicLoadFailure(pendingTopic, TopicLoadFailureReason.FAILED_CHECK_OWNERSHIP,
@@ -3802,6 +3826,53 @@ public class BrokerService implements Closeable {
             inactivityMonitor.schedule(this::createPendingLoadTopic, 100, MILLISECONDS);
             return null;
         });
+    }
+
+    /**
+     * Polls the next pending topic load whose topic future is not yet completed. A load that timed out while
+     * it was queued is dropped instead of being started: its timed-out future would otherwise stay cached until
+     * the managed ledger had been opened and closed again.
+     */
+    private TopicLoadingContext pollPendingTopicLoad() {
+        TopicLoadingContext pendingTopic;
+        while ((pendingTopic = pendingTopicLoadingQueue.poll()) != null) {
+            pendingTopic.trace("queued");
+            CompletableFuture<Optional<Topic>> topicFuture = pendingTopic.getTopicFuture();
+            if (!topicFuture.isDone()) {
+                return pendingTopic;
+            }
+            String topic = pendingTopic.getTopicName().toString();
+            if (log.isDebugEnabled()) {
+                log.debug(
+                        "[{}] Skip loading the pending topic since its topic load has already completed", topic);
+            }
+            pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+        }
+        return null;
+    }
+
+    /**
+     * Fails the pending topic loads, and the ones queued later, when the broker is shutting down, so that they
+     * don't wait for the topic load timeout and clients can look the topics up again.
+     */
+    private void rejectPendingTopicLoads() {
+        pendingTopicLoadsRejected = true;
+        failPendingTopicLoads();
+    }
+
+    private void failPendingTopicLoads() {
+        TopicLoadingContext pendingTopic;
+        while ((pendingTopic = pendingTopicLoadingQueue.poll()) != null) {
+            pendingTopic.trace("queued");
+            String topic = pendingTopic.getTopicName().toString();
+            CompletableFuture<Optional<Topic>> topicFuture = pendingTopic.getTopicFuture();
+            topicFuture.completeExceptionally(new ServiceUnitNotReadyException("Broker is shutting down"));
+            try {
+                pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+            } catch (RejectedExecutionException e) {
+                // the broker has already been closed
+            }
+        }
     }
 
     public CompletableFuture<PartitionedTopicMetadata> fetchPartitionedTopicMetadataCheckAllowAutoCreationAsync(
