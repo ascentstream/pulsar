@@ -23,8 +23,10 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.Setter;
@@ -61,6 +63,9 @@ public class TopicLoadingContext extends LatencyTracer {
     @Getter
     @Setter
     private CompletableFuture<Optional<Topic>> topicFuture;
+    @Getter
+    @Setter
+    @Nullable private Supplier<CompletableFuture<Boolean>> ownershipChecker;
     @Getter
     @Setter
     @Nullable private Map<String, String> properties;
