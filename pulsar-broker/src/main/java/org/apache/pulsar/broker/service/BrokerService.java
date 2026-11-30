@@ -1719,9 +1719,20 @@ public class BrokerService implements Closeable {
                                 dispatchEvent.accept(null);
                                 topicFuture.complete(Optional.of(nonPersistentTopic));
                             }).exceptionally(ex -> {
-                                log.warn("Replication check failed. Removing topic from topics list {}, {}", topic,
+                                log.warn("Non-persistent topic initialization failed. Closing topic {}, {}", topic,
                                         ex.getCause());
-                                nonPersistentTopic.stopReplProducers().whenComplete((v, exception) -> {
+                                // A retry uses the same remote producer names. Wait before close evicts the failed
+                                // load.
+                                nonPersistentTopic.stopReplProducers().exceptionally(stopException -> {
+                                    log.warn("[{}] Failed to stop replicators for partially initialized "
+                                            + "non-persistent topic", topic, stopException);
+                                    return null;
+                                }).thenCompose(__ -> nonPersistentTopic.close(true, true))
+                                        .whenComplete((v, closeException) -> {
+                                    if (closeException != null) {
+                                        log.warn("[{}] Failed to close partially initialized non-persistent topic",
+                                                topic, closeException);
+                                    }
                                     dispatchEvent.accept(ex);
                                     topicFuture.completeExceptionally(ex);
                                 });
