@@ -1294,18 +1294,18 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int resourceUsageTransportPublishIntervalInSecs = 60;
 
     @FieldContext(
-            dynamic = false,
+            dynamic = true,
             category = CATEGORY_POLICIES,
             doc = "Enables evaluating subscription pattern on broker side."
     )
-    private boolean enableBrokerSideSubscriptionPatternEvaluation = true;
+    private volatile boolean enableBrokerSideSubscriptionPatternEvaluation = true;
 
     @FieldContext(
-            dynamic = false,
+            dynamic = true,
             category = CATEGORY_POLICIES,
             doc = "Max length of subscription pattern"
     )
-    private int subscriptionPatternMaxLength = 50;
+    private volatile int subscriptionPatternMaxLength = 50;
 
     @FieldContext(
             dynamic = true,
@@ -1761,6 +1761,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean strictTopicNameEnabled = false;
 
     @FieldContext(
+            dynamic = true,
             category = CATEGORY_SERVER,
             doc = "The regular expression implementation to use for topic pattern matching. \n"
                     + "RE2J_WITH_JDK_FALLBACK is the default. It uses the RE2J implementation and falls back to "
@@ -1771,7 +1772,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "Bad or malicious regex patterns requiring extensive backtracing could cause high resource usage "
                     + "with RE2J_WITH_JDK_FALLBACK or JDK implementations."
     )
-    private TopicsPattern.RegexImplementation topicsPatternRegexImplementation =
+    private volatile TopicsPattern.RegexImplementation topicsPatternRegexImplementation =
             TopicsPattern.RegexImplementation.RE2J_WITH_JDK_FALLBACK;
 
     @FieldContext(
