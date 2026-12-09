@@ -226,9 +226,15 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         }
     }
 
-    @Test(timeOut = 30000)
-    public void testCloseAfterFailedLedgerSwitchKeepsIndividualAcks() throws Exception {
-        String ledgerName = "close-after-failed-cursor-ledger-switch";
+    @DataProvider
+    public Object[][] positionInMetadataStore() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "positionInMetadataStore", timeOut = 30000)
+    public void testCloseAfterFailedLedgerSwitchKeepsIndividualAcks(boolean positionInMetadataStore)
+            throws Exception {
+        String ledgerName = "close-after-failed-cursor-ledger-switch-" + positionInMetadataStore;
         ManagedLedgerConfig config = defaultConfig().setMaxUnackedRangesToPersistInMetadataStore(1);
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
@@ -241,17 +247,17 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
 
         // Only the next mark-delete is persisted right away. The later ACKs stay in memory until the close.
         cursor.setThrottleMarkDelete(0.001);
-        markDelete(cursor, next).get(10, TimeUnit.SECONDS);
+        // Acknowledgments queued behind a switch don't take the permit, so take it before the switch.
+        markDelete(cursor, positionInMetadataStore ? next : caughtUp).get(10, TimeUnit.SECONDS);
         CompletableFuture<Void> createGate = bkc.promiseAfter(0);
         cursor.startCreatingNewMetadataLedger();
-        // On this branch an acknowledgment that gets no permit is held in memory during the switch as well. Upstream
-        // queues it behind the switch and stores it in the metadata store when the switch fails.
-        markDelete(cursor, caughtUp).get(10, TimeUnit.SECONDS);
-        assertThat(cursor.pendingMarkDeleteOps).isEmpty();
-        assertThat(cursor.isDirty()).isTrue();
+        // A mark-delete queued behind the failed switch is stored in the metadata store instead.
+        CompletableFuture<Void> queuedMarkDelete = positionInMetadataStore
+                ? markDelete(cursor, caughtUp) : CompletableFuture.completedFuture(null);
         createGate.completeExceptionally(BKException.create(BKException.Code.NotEnoughBookiesException));
+        queuedMarkDelete.get(10, TimeUnit.SECONDS);
         Awaitility.await().until(() -> cursor.state == ManagedCursorImpl.State.NoLedger);
-        long referencedLedgerId = oldCursorLedgerId;
+        long referencedLedgerId = positionInMetadataStore ? -1 : oldCursorLedgerId;
         assertThat(readCursorInfo(ledger, cursor).getCursorsLedgerId()).isEqualTo(referencedLedgerId);
 
         List<Position> positions = new ArrayList<>();
@@ -273,6 +279,10 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
                     .containsExactly(positions.get(0), positions.get(2), positions.get(4));
         } finally {
             entries.forEach(Entry::release);
+        }
+        if (positionInMetadataStore) {
+            // Nothing references the old cursor ledger anymore, so the close deletes it.
+            Awaitility.await().untilAsserted(() -> assertThat(bkc.getLedgers()).doesNotContain(oldCursorLedgerId));
         }
         reopenedLedger.close();
     }

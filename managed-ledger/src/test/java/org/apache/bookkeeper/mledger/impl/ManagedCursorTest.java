@@ -7740,9 +7740,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
             Position first = ledger.addEntry("first".getBytes());
             Position acknowledged = ledger.addEntry("acknowledged".getBytes());
+            Position queued = ledger.addEntry("queued".getBytes());
 
             // The first acknowledgement consumes the only rate-limit permit; the next one is throttled: it is
-            // reported as successful, but recorded only in lastMarkDeleteEntry, and the cursor is dirty.
+            // reported as successful, but recorded only in lastMarkDeleteEntry, and the cursor is dirty. It is
+            // submitted before the switch, since acknowledgements are queued instead of deferred during a switch.
             markDelete(cursor, first).get(10, TimeUnit.SECONDS);
             markDelete(cursor, acknowledged).get(10, TimeUnit.SECONDS);
             assertThat(cursor.isDirty()).isTrue();
@@ -7759,13 +7761,21 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 cursor.flush();
                 return cursor.pendingMarkDeleteOps.size() == 1;
             });
+            CompletableFuture<Void> queuedMarkDelete = markDelete(cursor, queued);
+            assertThat(cursor.pendingMarkDeleteOps).hasSize(2);
             assertThat(cursor.isDirty()).as("flush() cleared the dirty flag").isFalse();
 
             // Fail the write to the new ledger and the metadata-store fallback, so the switch fails with a
-            // MetaStoreException and the queued mark-delete is dropped.
+            // MetaStoreException and the queued mark-deletes are drained.
             failCursorPut.set(true);
             bkc.addEntryFailAfter(0, BKException.Code.WriteException);
             createGate.complete(null);
+
+            // The mark-delete queued during the switch fails together with the switch.
+            assertThat(queuedMarkDelete.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS))
+                    .as("the mark-delete queued during the switch must fail with the ledger creation failure")
+                    .isNotNull();
+            failCursorPut.set(false);
 
             // The deferred position is still ahead of the persisted position: the next flush() must retry it,
             // so the cursor must become dirty again.
@@ -7773,60 +7783,9 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     assertThat(cursor.isDirty())
                             .as("the deferred position must still be pending flush after the failed ledger switch")
                             .isTrue());
-            failCursorPut.set(false);
             ledger.close();
         } finally {
             gatedFactory.shutdown();
-        }
-    }
-
-    /**
-     * An acknowledgement that gets no rate-limit permit is held in memory while the cursor ledger is being switched
-     * as well: it is reported as successful, is not queued behind the switch, and the next flush() persists it.
-     */
-    @Test(timeOut = 30000)
-    void testAckWithoutPermitIsDeferredDuringLedgerSwitch() throws Exception {
-        String ledgerName = "deferred-ack-during-cursor-ledger-switch";
-        ManagedLedgerFactoryImpl localFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        try {
-            // The 5 second permit interval leaves ample time between the two acknowledgements below.
-            ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0.2);
-            ManagedLedgerImpl ledger = (ManagedLedgerImpl) localFactory.open(ledgerName, config);
-            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
-            Position first = ledger.addEntry("first".getBytes());
-            Position second = ledger.addEntry("second".getBytes());
-
-            markDelete(cursor, first).get(10, TimeUnit.SECONDS);
-
-            // Hold the creation of the new cursor ledger so the cursor stays in SwitchingLedger.
-            CompletableFuture<Void> createGate = bkc.promiseAfter(0);
-            cursor.startCreatingNewMetadataLedger();
-            Awaitility.await().atMost(5, TimeUnit.SECONDS)
-                    .until(() -> cursor.state == ManagedCursorImpl.State.SwitchingLedger);
-
-            // The second acknowledgement gets no permit: it is deferred, not queued behind the switch.
-            markDelete(cursor, second).get(10, TimeUnit.SECONDS);
-            assertThat(cursor.pendingMarkDeleteOps).isEmpty();
-            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(second);
-            assertThat(cursor.lastMarkDeleteEntry.newPosition).isEqualTo(second);
-            assertThat(cursor.isDirty()).isTrue();
-
-            createGate.complete(null);
-            // The switch is waited for without a permit: the deferred position has to be persisted by a flush()
-            Awaitility.await().atMost(5, TimeUnit.SECONDS)
-                    .until(() -> cursor.state == ManagedCursorImpl.State.Open);
-            assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(first);
-            assertThat(cursor.isDirty()).isTrue();
-
-            // A flush() once a permit is available persists the deferred position.
-            Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> {
-                cursor.flush();
-                return second.equals(cursor.getPersistentMarkDeletedPosition());
-            });
-            assertThat(cursor.isDirty()).isFalse();
-            ledger.close();
-        } finally {
-            localFactory.shutdown();
         }
     }
 
