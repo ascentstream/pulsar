@@ -103,6 +103,8 @@ import org.apache.pulsar.broker.limiter.ConnectionController;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.broker.namespace.LookupOptions;
+import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.ConsumerBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServerMetadataException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
@@ -184,6 +186,7 @@ import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
+import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.protocol.ByteBufPair;
@@ -196,6 +199,7 @@ import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
 import org.apache.pulsar.common.topics.TopicList;
+import org.apache.pulsar.common.topics.TopicsPattern;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.StringInterner;
 import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
@@ -2711,10 +2715,59 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
     }
 
+    private CompletableFuture<Optional<Policies>> getNamespacePoliciesAsync(NamespaceName namespaceName) {
+        PulsarResources pulsarResources = getBrokerService().pulsar().getPulsarResources();
+        NamespaceResources namespaceResources =
+                pulsarResources != null ? pulsarResources.getNamespaceResources() : null;
+        if (namespaceResources == null) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        CompletableFuture<Optional<Policies>> future = namespaceResources.getPoliciesAsync(namespaceName);
+        return future != null ? future : CompletableFuture.completedFuture(Optional.empty());
+    }
+
     private void internalHandleGetTopicsOfNamespace(String namespace, NamespaceName namespaceName, long requestId,
                                                     CommandGetTopicsOfNamespace.Mode mode,
                                                     Optional<String> topicsPattern, Optional<String> topicsHash,
                                                     Semaphore lookupSemaphore) {
+        CompletableFuture<Optional<Policies>> policiesFuture = topicsPattern.isPresent()
+                ? getNamespacePoliciesAsync(namespaceName)
+                : CompletableFuture.completedFuture(Optional.empty());
+        policiesFuture.whenComplete((policiesOpt, policyEx) -> {
+            if (policyEx != null) {
+                Throwable cause = FutureUtil.unwrapCompletionException(policyEx);
+                log.warn("[{}] Error GetTopicsOfNamespace for namespace {}: failed to read namespace policies, "
+                        + "requestId {}", remoteAddress, namespace, requestId, cause);
+                if (ctx().channel().isActive()) {
+                    commandSender.sendErrorResponse(requestId,
+                            BrokerServiceException.getClientErrorCode(new ServerMetadataException(cause)),
+                            cause.getMessage());
+                }
+                lookupSemaphore.release();
+                return;
+            }
+            if (!ctx().channel().isActive()) {
+                lookupSemaphore.release();
+                return;
+            }
+            boolean effectiveEvaluation = policiesOpt
+                    .map(p -> p.enableBrokerSideSubscriptionPatternEvaluation)
+                    .orElseGet(conf::isEnableBrokerSideSubscriptionPatternEvaluation);
+            int effectiveMaxLength = policiesOpt
+                    .map(p -> p.subscriptionPatternMaxLength)
+                    .orElseGet(conf::getSubscriptionPatternMaxLength);
+            internalHandleGetTopicsOfNamespaceWithPolicies(namespace, namespaceName, requestId, mode, topicsPattern,
+                    topicsHash, lookupSemaphore, effectiveEvaluation, effectiveMaxLength);
+        });
+    }
+
+    private void internalHandleGetTopicsOfNamespaceWithPolicies(String namespace, NamespaceName namespaceName,
+                                                                long requestId,
+                                                                CommandGetTopicsOfNamespace.Mode mode,
+                                                                Optional<String> topicsPattern, Optional<String> topicsHash,
+                                                                Semaphore lookupSemaphore,
+                                                                boolean enableSubscriptionPatternEvaluation,
+                                                                int maxSubscriptionPatternLength) {
         BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
         TopicListSizeResultCache.ResultHolder
                 listSizeHolder = service.getTopicListSizeResultCache().getTopicListSize(namespaceName.toString(), mode);
@@ -2732,17 +2785,13 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                 // filter system topic
                                                 List<String> filteredTopics = topics;
 
-                                                boolean enableSubscriptionPatternEvaluation =
-                                                        conf.isEnableBrokerSideSubscriptionPatternEvaluation();
-                                                int maxSubscriptionPatternLength =
-                                                        conf.getSubscriptionPatternMaxLength();
                                                 if (enableSubscriptionPatternEvaluation && topicsPattern.isPresent()) {
                                                     if (topicsPattern.get().length() <= maxSubscriptionPatternLength) {
                                                         filterTopics = true;
+                                                        TopicsPattern.RegexImplementation regexImpl =
+                                                                conf.getTopicsPatternRegexImplementation();
                                                         filteredTopics = TopicList.filterTopics(filteredTopics,
-                                                                service.getTopicsPatternCache().get(
-                                                                        topicsPattern.get(),
-                                                                        conf.getTopicsPatternRegexImplementation()));
+                                                                service.getTopicsPatternCache().get(topicsPattern.get(), regexImpl));
                                                     } else {
                                                         log.info(
                                                                 "[{}] Subscription pattern provided [{}] was longer "
