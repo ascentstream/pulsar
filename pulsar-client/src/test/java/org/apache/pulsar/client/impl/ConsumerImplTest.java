@@ -573,6 +573,17 @@ public class ConsumerImplTest {
         Assert.assertNull(checkException);
     }
 
+    @Test
+    public void testUnrecoverableErrorKeepsConsumerClosed() throws Exception {
+        consumer.subscribeFuture().complete(consumer);
+        consumer.closeWhenReceivedUnrecoverableError(new PulsarClientException.TopicDoesNotExistException(topic), null);
+
+        // Observe the state after the close completion callback has run on the consumer executor.
+        assertThat(internalExecutor.submit(consumer::getState).get(5, TimeUnit.SECONDS))
+                .isEqualTo(HandlerState.State.Closed);
+        assertThatThrownBy(() -> consumer.receiveAsync().join())
+                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+    }
 
     /**
      * The broker can close the consumer while a subscribe attempt is pending, and the consumer then subscribes again
