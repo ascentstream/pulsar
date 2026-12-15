@@ -691,6 +691,7 @@ public class PersistentTopicTest extends BrokerTestBase {
             return brokerService;
         };
         restartBroker();
+        admin.lookups().lookupTopic(topicName);
         BrokerService brokerService = pulsar.getBrokerService();
         assertThat(brokerService).isSameAs(pulsarTestContext.getBrokerService());
         TopicPoliciesService policiesService = spy(pulsar.getTopicPoliciesService());
@@ -1112,6 +1113,7 @@ public class PersistentTopicTest extends BrokerTestBase {
                                                                                     boolean cancelDuplicate)
             throws Exception {
         String topicName = "persistent://prop/ns-abc/concurrent-subscription-creation";
+        admin.lookups().lookupTopic(topicName);
         String subscriptionName = "mixed-subscription";
         PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
                 .getOrCreateTopic(topicName).get(30, TimeUnit.SECONDS);
@@ -1184,6 +1186,7 @@ public class PersistentTopicTest extends BrokerTestBase {
         @Cleanup
         PulsarClient client = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
         String topicName = "persistent://prop/ns-abc/pending-subscription-publication";
+        admin.lookups().lookupTopic(topicName);
         String subscriptionName = "mixed-subscription";
         CompletableFuture<ManagedCursor> cursorCached = new CompletableFuture<>();
         CompletableFuture<Void> nonDurableAdmissionChecked = new CompletableFuture<>();
@@ -1261,6 +1264,7 @@ public class PersistentTopicTest extends BrokerTestBase {
     @Test
     public void testNonDurableSubscriptionAllowedAfterDurableCursorInitializationFails() throws Exception {
         String topicName = "persistent://prop/ns-abc/failed-durable-subscription-creation";
+        admin.lookups().lookupTopic(topicName);
         String subscriptionName = "mixed-subscription";
         PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
                 .getOrCreateTopic(topicName).get(30, TimeUnit.SECONDS);

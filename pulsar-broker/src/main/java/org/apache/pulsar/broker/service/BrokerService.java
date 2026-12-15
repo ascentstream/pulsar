@@ -1332,8 +1332,20 @@ public class BrokerService implements Closeable {
                     recordTopicLoadFailure(context, unwrapped);
                     return Optional.empty();
                 });
-                context.trace("topic exists", checkNonPartitionedTopicExists(topicName)).thenAccept(exists -> {
-                    if (!exists && !createIfMissing) {
+                context.trace("topic exists", checkNonPartitionedTopicExists(topicName))
+                        .thenCompose(exists -> {
+                            if (!exists && !createIfMissing) {
+                                return CompletableFuture.completedFuture(false);
+                            }
+                            // On a non-owner, the topic policy wait would start the policy cache initialization of
+                            // the namespace, which can take as long as topicPoliciesCacheInitTimeoutSeconds. The
+                            // ownership checker of the load checks again, because the bundle can move during the wait.
+                            return trackTopicLoadFailure(context, TopicLoadFailureReason.FAILED_CHECK_OWNERSHIP,
+                                    context.trace("ownership-before-topic-policies",
+                                            checkTopicNsOwnership(topicName.toString()))).thenApply(__ -> true);
+                        })
+                        .thenAccept(load -> {
+                            if (!load) {
                         topicFuture.complete(Optional.empty());
                         return;
                     }
