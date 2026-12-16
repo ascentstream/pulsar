@@ -218,7 +218,16 @@ public class PersistentSubscription extends AbstractSubscription {
         return setReplicated(replicated, true);
     }
 
+    /**
+     * A non-durable subscription cannot be replicated: the remote cluster would create a durable subscription for it,
+     * which stays after this one is gone.
+     *
+     * @return true if the replicated property of the cursor was updated
+     */
     protected boolean setReplicated(Boolean replicated, boolean isPersistent) {
+        if (replicated != null && replicated && cursor != null && !cursor.isDurable()) {
+            return false;
+        }
         ServiceConfiguration config = topic.getBrokerService().getPulsar().getConfig();
         if (!config.isEnableReplicatedSubscriptions()) {
             log.warn("[{}][{}] Failed set replicated subscription status to {}, please enable the "
