@@ -360,38 +360,33 @@ public class ResourceGroup implements AutoCloseable{
         return retStats;
     }
 
-    private PerMonitoringClassFields createPerMonitoringClassFields(ResourceGroupMonitoringClass monClass,
-                                                                    String remoteCluster) {
-        PerMonitoringClassFields value =
-                PerMonitoringClassFields.create(getCacheDuration());
-        switch (monClass) {
-            case Publish:
-                value.configValuesPerPeriod.bytes = rgConfig.getPublishRateInBytes() == null
-                        ? -1 : rgConfig.getPublishRateInBytes();
-                value.configValuesPerPeriod.messages = rgConfig.getPublishRateInMsgs() == null
-                        ? -1 : rgConfig.getPublishRateInMsgs();
-                break;
-            case Dispatch:
-                value.configValuesPerPeriod.bytes = rgConfig.getDispatchRateInBytes() == null
-                        ? -1 : rgConfig.getDispatchRateInBytes();
-                value.configValuesPerPeriod.messages = rgConfig.getDispatchRateInMsgs() == null
-                        ? -1 : rgConfig.getDispatchRateInMsgs();
-                break;
-            case ReplicationDispatch:
-                requireNonNull(remoteCluster, "remoteCluster cannot be null when monClass is ReplicationDispatch");
-                DispatchRate dispatchRate =
-                        rgConfig.getReplicatorDispatchRate().get(getReplicatorDispatchRateLimiterKey(remoteCluster));
-                if (dispatchRate != null) {
-                    value.configValuesPerPeriod.bytes = dispatchRate.getDispatchThrottlingRateInByte();
-                    value.configValuesPerPeriod.messages =
-                            dispatchRate.getDispatchThrottlingRateInMsg();
-                } else {
-                    value.configValuesPerPeriod.bytes = rgConfig.getReplicationDispatchRateInBytes() == null ? -1 :
-                            rgConfig.getReplicationDispatchRateInBytes();
-                    value.configValuesPerPeriod.messages = rgConfig.getReplicationDispatchRateInMsgs() == null ? -1 :
-                            rgConfig.getReplicationDispatchRateInMsgs();
+    // Drop the usage of the remote brokers that have not reported for longer than expiryMillis, so that the usage
+    // they last reported does not count forever, and remove their RemoteBroker series of the remote usage counters.
+    protected void removeStaleRemoteBrokerUsage(ResourceGroupMonitoringClass monClass, long expiryMillis) {
+        final PerMonitoringClassFields monEntity = this.monitoringClassFields[monClass.ordinal()];
+        final long oldestValidReadTime = System.currentTimeMillis() - expiryMillis;
+        monEntity.usageFromOtherBrokersLock.lock();
+        try {
+            monEntity.usageFromOtherBrokers.entrySet().removeIf(entry -> {
+                final PerBrokerUsageStats brokerUsage = entry.getValue();
+                if (brokerUsage.lastResourceUsageReadTimeMSecsSinceEpoch >= oldestValidReadTime) {
+                    return false;
                 }
-                break;
+                final String broker = entry.getKey();
+                rgRemoteUsageReportsBytes.remove(this.ruConsumer.getID(), monClass.name(), broker);
+                rgRemoteUsageReportsMessages.remove(this.ruConsumer.getID(), monClass.name(), broker);
+                if (log.isDebugEnabled()) {
+                    log.debug("removeStaleRemoteBrokerUsage for RG={}: removed the usage of broker={} for monClass={}, "
+                                    + "it has not reported for more than {} ms",
+                            this.resourceGroupName, broker, monClass, expiryMillis);
+                }
+                return true;
+            });
+        } finally {
+            monEntity.usageFromOtherBrokersLock.unlock();
+        }
+    }
+
         }
         return value;
     }
@@ -999,7 +994,8 @@ public class ResourceGroup implements AutoCloseable{
 
     // Usage stats for this RG obtained from other brokers.
     protected static class PerBrokerUsageStats {
-        // Time when we last read about the <RG, broker> in resourceUsageListener; for debugging.
+        // Time when we last read about the <RG, broker> in resourceUsageListener; used to expire the entries of the
+        // brokers that stopped reporting.
         public long lastResourceUsageReadTimeMSecsSinceEpoch;
 
         // Usage stats about the <RG, broker>.

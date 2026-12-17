@@ -814,6 +814,13 @@ public class ResourceGroupService implements AutoCloseable{
         }
     }
 
+    // How long a remote broker may stay silent before the usage it last reported is dropped. A running broker can
+    // legitimately skip up to MaxUsageReportSuppressRounds reports, when its usage barely changes.
+    private long getRemoteBrokerUsageExpiryMillis() {
+        return TimeUnit.SECONDS.toMillis(pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs())
+                * (MaxUsageReportSuppressRounds + 1 + RemoteBrokerUsageExpiryExtraRounds);
+    }
+
     // Periodically calculate the updated quota for all RGs in the background,
     // from the reports received from other brokers.
     // [Visibility for unit testing.]
@@ -919,6 +926,8 @@ public class ResourceGroupService implements AutoCloseable{
     @VisibleForTesting
     protected void calculateQuotaByMonClass(String rgName, ResourceGroup resourceGroup,
                                             ResourceGroupMonitoringClass monClass) throws PulsarAdminException {
+        // Drop the usage of the remote brokers that stopped reporting before it is counted again.
+        resourceGroup.removeStaleRemoteBrokerUsage(monClass, getRemoteBrokerUsageExpiryMillis());
         Map<String /* remoteCluster */, BytesAndMessagesCount> globalUsageStats =
                 resourceGroup.getGlobalUsageStats(monClass);
         Map<String /* remoteCluster */, BytesAndMessagesCount> localUsageStats =
@@ -1122,6 +1131,11 @@ public class ResourceGroupService implements AutoCloseable{
 
     // Convenient shorthand, for MaxUsageReportSuppressRounds converted to a time interval in milliseconds.
     protected static long maxIntervalForSuppressingReportsMSecs;
+
+    // The number of publish rounds, on top of the longest silence of a running broker (MaxUsageReportSuppressRounds + 1
+    // rounds), after which the usage reported by a remote broker is considered stale: it allows for the delay between
+    // a broker publishing its usage and another broker receiving it.
+    protected static final int RemoteBrokerUsageExpiryExtraRounds = 2;
 
     // Labels for the various counters used here.
     private static final String[] resourceGroupLabel = {"ResourceGroup"};
