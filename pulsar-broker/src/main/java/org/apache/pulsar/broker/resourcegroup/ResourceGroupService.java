@@ -195,6 +195,7 @@ public class ResourceGroupService implements AutoCloseable{
             log.warn("Failed to close resource group {}", rg.getID(), e);
         }
         resourceGroupsMap.remove(name);
+        rg.removeRemoteUsageMetrics();
     }
 
     /**
