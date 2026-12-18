@@ -24,6 +24,7 @@ import io.netty.util.Recycler;
 import io.netty.util.Recycler.Handle;
 import io.netty.util.ReferenceCountUtil;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -352,27 +353,29 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
                 // This add left the queue of the pending adds, so a close of the managed ledger waits for its callback
                 CompletableFuture<Void> completion = ml.trackAddThatClosesItsLedger();
                 closeStart = PublishTrace.now(trace);
-                ledger.asyncClose((rc, lh, closeCtx) -> {
-                    PublishTrace.finish(trace, Stage.LEDGER_CLOSE_WAIT, closeStart);
-                    try {
-                        closeComplete(rc, lh, closeCtx);
-                    } finally {
-                        completion.complete(null);
-                    }
-                }, ctx);
+                ledger.asyncClose((rc, lh, closeCtx) -> completeRollover(rc, lh, closeCtx, completion), ctx);
             }
         } else {
             updateLatency();
-            AddEntryCallback cb = callbackUpdater.getAndSet(this, null);
-            if (cb != null) {
-                cb.addComplete(lastEntry, data.asReadOnly(), ctx);
-                ml.notifyCursors();
-                ml.notifyWaitingEntryCallBacks();
-                ReferenceCountUtil.release(data);
-                this.recycle();
-            } else {
-                ReferenceCountUtil.release(data);
+            completeAdd(lastEntry, ctx);
+        }
+    }
+
+    private void completeRollover(int rc, LedgerHandle lh, Object ctx, CompletableFuture<Void> completion) {
+        PublishTrace.finish(trace, Stage.LEDGER_CLOSE_WAIT, closeStart);
+        Runnable finish = () -> {
+            try {
+                closeComplete(rc, lh, ctx);
+            } finally {
+                completion.complete(null);
             }
+        };
+        // Ledger creation is queued on this executor. Finish the last add before that task can run. The executor is
+        // the single thread of this managed ledger, so a task queued from that thread runs after the current task.
+        try {
+            ml.getExecutor().execute(finish);
+        } catch (RejectedExecutionException e) {
+            finish.run();
         }
     }
 
@@ -387,18 +390,28 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             log.warn("Error when closing ledger {}. Status={}", lh.getId(), BKException.getMessage(rc));
         }
 
-        ml.ledgerClosedWithReason(lh, LedgerRollReason.FULL);
-        updateLatency();
+        try {
+            ml.ledgerClosedWithReason(lh, LedgerRollReason.FULL);
+        } finally {
+            // The add was acknowledged even if scheduling the next ledger fails during shutdown.
+            updateLatency();
+            completeAdd(PositionFactory.create(lh.getId(), entryId), ctx);
+        }
+    }
 
+    private void completeAdd(Position pos, Object ctx) {
         AddEntryCallback cb = callbackUpdater.getAndSet(this, null);
-        if (cb != null) {
-            cb.addComplete(PositionFactory.create(lh.getId(), entryId), data.asReadOnly(), ctx);
+        if (cb == null) {
+            ReferenceCountUtil.release(data);
+            return;
+        }
+        try {
+            cb.addComplete(pos, data.asReadOnly(), ctx);
             ml.notifyCursors();
             ml.notifyWaitingEntryCallBacks();
+        } finally {
             ReferenceCountUtil.release(data);
             this.recycle();
-        } else {
-            ReferenceCountUtil.release(data);
         }
     }
 

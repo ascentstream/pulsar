@@ -25,6 +25,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -1199,6 +1200,54 @@ public class ManagedLedgerBkTest extends BookKeeperClusterTestCase {
         assertEquals(3, c1.getNumberOfEntries());
         assertEquals(3, c1.getNumberOfEntriesInBacklog(false));
         assertTrue(p1.getLedgerId() != p3.getLedgerId());
+    }
+
+    @DataProvider
+    public Object[][] entriesPerLedger() {
+        return new Object[][]{{20}, {1000}};
+    }
+
+    @Test(dataProvider = "entriesPerLedger")
+    public void testAddCompletionsKeepOrder(int entriesPerLedger) throws Exception {
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedgerConfig config = new ManagedLedgerConfig()
+                .setEnsembleSize(2).setWriteQuorumSize(2).setAckQuorumSize(2)
+                .setMaxEntriesPerLedger(entriesPerLedger);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("add-order-" + UUID.randomUUID(), config);
+
+        int entries = 200;
+        List<Position> completed = new CopyOnWriteArrayList<>();
+        AtomicReference<ManagedLedgerException> failure = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(entries);
+        AddEntryCallback callback = new AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                completed.add(position);
+                latch.countDown();
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                failure.compareAndSet(null, exception);
+                latch.countDown();
+            }
+        };
+        // Submit from the ledger thread to exercise inline add completion and asynchronous ledger close.
+        ledger.getExecutor().execute(() -> {
+            for (int i = 0; i < entries; i++) {
+                ledger.asyncAddEntry(("entry-" + i).getBytes(StandardCharsets.UTF_8), callback, null);
+            }
+        });
+        assertTrue(latch.await(30, TimeUnit.SECONDS));
+        assertNull(failure.get());
+        assertEquals(completed.size(), entries);
+        assertEquals(completed.stream().mapToLong(Position::getLedgerId).distinct().count(),
+                (entries + entriesPerLedger - 1) / entriesPerLedger);
+        for (int i = 1; i < entries; i++) {
+            assertTrue(completed.get(i - 1).compareTo(completed.get(i)) < 0, "completed out of order at " + i);
+        }
     }
 
     /**
