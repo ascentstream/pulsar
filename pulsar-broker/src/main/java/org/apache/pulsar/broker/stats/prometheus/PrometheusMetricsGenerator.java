@@ -324,7 +324,10 @@ public class PrometheusMetricsGenerator implements AutoCloseable {
         try {
             SimpleTextOutputStream stream = new SimpleTextOutputStream(buf);
 
-            generateSystemMetrics(stream, pulsar.getConfiguration().getClusterName());
+            String cluster = pulsar.getConfiguration().getClusterName();
+            generateSystemMetrics(stream, cluster);
+            pulsar.getBrokerService().collectRequestFrameMemoryMetrics((name, value) ->
+                    metricStreams.writeSample(name, value, "cluster", cluster, "pulsar_cluster", cluster));
 
             NamespaceStatsAggregator.generate(pulsar, includeTopicMetrics, includeConsumerMetrics,
                     includeProducerMetrics, splitTopicAndPartitionIndexLabel, metricStreams);
