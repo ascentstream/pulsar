@@ -130,6 +130,7 @@ class OpScan implements ReadEntriesCallback {
         if (cursor.hasMoreEntries(searchPosition)) {
             OpReadEntry opReadEntry = OpReadEntry.create(cursor, searchPosition, batchSize, NO_MAX_SIZE_LIMIT,
             this, OpScan.this.ctx, null, null, false);
+            cursor.readOperationStarted();
             ledger.asyncReadEntries(opReadEntry);
         } else {
             callback.scanComplete(lastSeenPosition, ScanOutcome.COMPLETED, OpScan.this.ctx);
