@@ -109,7 +109,6 @@ public abstract class PersistentReplicator extends AbstractReplicator
     private final Object dispatchRateLimiterLock = new Object();
 
     private volatile int readBatchSize;
-    private final int readMaxSizeBytes;
 
     private final int producerQueueThreshold;
 
@@ -154,12 +153,17 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 Codec.decode(cursor.getName()), cursor, null);
 
         readBatchSize = getMaxReadBatchSize();
-        readMaxSizeBytes = brokerService.pulsar().getConfiguration().getDispatcherMaxReadSizeBytes();
         producerQueueThreshold = (int) (producerQueueSize * 0.9);
 
         this.initializeDispatchRateLimiterIfNeeded();
 
         startProducer();
+    }
+
+    private int getMaxReadSizeBytes() {
+        // a non-positive value would make ReadLimits unreadable and stall the replicator; the dispatchers
+        // guard against it the same way
+        return Math.max(brokerService.pulsar().getConfiguration().getDispatcherMaxReadSizeBytes(), 1);
     }
 
     private int getMaxReadBatchSize() {
@@ -250,7 +254,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
     /**
      * Calculate read limits for a read operation. Takes the rate limiter into account if it's enabled.
-     * Also limits to current readBatchSize and readMaxSizeBytes.
+     * Also limits to current readBatchSize and the current dynamic maximum read size in bytes.
      */
     private ReadLimits getReadLimits(int permits) {
 
@@ -263,7 +267,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
         }
 
         long readLimitOnMsg = permits;
-        long readLimitOnByte = readMaxSizeBytes;
+        // read at use time so that a dynamic update of dispatcherMaxReadSizeBytes reaches running replicators
+        long readLimitOnByte = getMaxReadSizeBytes();
 
         // Apply topic replicator dispatch rate limit.
         DispatchRateLimiter dispatchRateLimiter = this.dispatchRateLimiter.orElse(null);
