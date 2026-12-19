@@ -603,8 +603,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 .updateBrokerValue(formatSchemaCompatibilityStrategy(schemaCompatibilityStrategy));
         topicPolicies.getDispatchRate().updateBrokerValue(dispatchRateInBroker(config));
         topicPolicies.getSchemaValidationEnforced().updateBrokerValue(config.isSchemaValidationEnforced());
-        topicPolicies.getEntryFilters().updateBrokerValue(new EntryFilters(String.join(",",
-                config.getEntryFilterNames())));
+        updateBrokerEntryFilterNames();
         topicPolicies.getDispatcherPauseOnAckStatePersistentEnabled()
                 .updateBrokerValue(config.isDispatcherPauseOnAckStatePersistentEnabled());
         updateEntryFilters();
@@ -1467,6 +1466,17 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             closeResourceGroupLimiter();
         }
         updateActiveRateLimiters();
+    }
+
+    private void updateBrokerEntryFilterNames() {
+        topicPolicies.getEntryFilters().updateBrokerValue(new EntryFilters(String.join(",",
+                brokerService.pulsar().getConfiguration().getEntryFilterNames())));
+    }
+
+    // entryFilterNames is dynamic and can be updated online.
+    public void updateBrokerEntryFilters() {
+        updateBrokerEntryFilterNames();
+        updateEntryFilters();
     }
 
     protected void closeResourceGroupLimiter() {
