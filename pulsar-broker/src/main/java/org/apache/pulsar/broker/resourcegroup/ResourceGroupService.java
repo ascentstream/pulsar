@@ -24,6 +24,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
 import io.prometheus.client.Counter;
 import io.prometheus.client.Gauge;
+import io.prometheus.client.SimpleCollector;
 import io.prometheus.client.Summary;
 import io.prometheus.client.Summary.Child.Value;
 import io.prometheus.client.Summary.Timer;
@@ -196,6 +197,21 @@ public class ResourceGroupService implements AutoCloseable{
         }
         resourceGroupsMap.remove(name);
         rg.removeRemoteUsageMetrics();
+        removeMetricSeries(name);
+    }
+
+    /**
+     * Removes the series of the deleted resource group from the static counters. A child created by
+     * {@code labels(...)} stays registered (and exported) until it is removed explicitly, so otherwise the
+     * series of a deleted group would be exported with their last value for the lifetime of the JVM.
+     */
+    private static void removeMetricSeries(String rgName) {
+        for (SimpleCollector<?> counter : new SimpleCollector<?>[] {rgCalculatedQuotaBytes,
+                rgCalculatedQuotaMessages, rgLocalUsageBytes, rgLocalUsageMessages, rgUpdates, rgTenantRegisters,
+                rgTenantUnRegisters, rgNamespaceRegisters, rgNamespaceUnRegisters}) {
+            ResourceGroup.removeSeriesOfResourceGroup(counter, rgName);
+        }
+        ResourceGroup.removeLocalUsageReportMetrics(rgName);
     }
 
     /**

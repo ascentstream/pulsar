@@ -869,6 +869,14 @@ public class RGUsageMTAggrWaitForAllMsgsTest extends ProducerConsumerBase {
         for (String rgname : rgNames) {
             this.rgservice.resourceGroupDelete(rgname);
         }
+        // Deleting a resource group removes its metric series, so the next round counts from zero again.
+        residualTenantRegs = 0;
+        residualNamespaceRegs = 0;
+        residualSentNumBytes = 0;
+        residualSentNumMessages = 0;
+        residualRecvdNumBytes = 0;
+        residualRecvdNumMessages = 0;
+        numLocalUsageReports = 0;
     }
 
     // Snapshot the current Prometheus counter values into the residual fields.

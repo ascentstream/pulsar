@@ -568,6 +568,13 @@ public class ResourceGroup implements AutoCloseable{
         return retVal;
     }
 
+    // Removes the series of the static local-usage-report counter that belong to the given resource group.
+    // Called when the resource group is deleted: the counter is static, so otherwise the series would stay
+    // exported for the lifetime of the JVM.
+    static void removeLocalUsageReportMetrics(String rgName) {
+        removeSeriesOfResourceGroup(rgLocalUsageReportCount, rgName);
+    }
+
     // Removes the per-remote-broker series of the static remote-usage counters that belong to this resource group.
     // Called when the resource group is deleted: the counters are static, so otherwise the series would stay
     // exported for the lifetime of the JVM.
