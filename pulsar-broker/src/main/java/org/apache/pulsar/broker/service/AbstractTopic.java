@@ -615,6 +615,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 .dispatchThrottlingRateInMsg(config.getDispatchThrottlingRatePerTopicInMsg())
                 .dispatchThrottlingRateInByte(config.getDispatchThrottlingRatePerTopicInByte())
                 .ratePeriodInSecond(1)
+                .relativeToPublishRate(config.isDispatchThrottlingRateRelativeToPublishRate())
                 .build();
     }
 
@@ -630,6 +631,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             .dispatchThrottlingRateInMsg(config.getDispatchThrottlingRatePerSubscriptionInMsg())
             .dispatchThrottlingRateInByte(config.getDispatchThrottlingRatePerSubscriptionInByte())
             .ratePeriodInSecond(1)
+            .relativeToPublishRate(config.isDispatchThrottlingRateRelativeToPublishRate())
             .build();
     }
 
@@ -638,6 +640,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             .dispatchThrottlingRateInMsg(config.getDispatchThrottlingRatePerReplicatorInMsg())
             .dispatchThrottlingRateInByte(config.getDispatchThrottlingRatePerReplicatorInByte())
             .ratePeriodInSecond(1)
+            .relativeToPublishRate(config.isDispatchThrottlingRateRelativeToPublishRate())
             .build();
     }
 
