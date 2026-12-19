@@ -2913,6 +2913,23 @@ public class BrokerService implements Closeable {
         });
     }
 
+    /**
+     * Iterates over all loaded topics in the broker, and also over the topics that are still loading once their load
+     * completes. This is meant for dynamic configuration listeners: a topic that is still loading has already read
+     * the broker-level configuration when it was created, so it would otherwise keep the value from before the
+     * update. The consumer runs on the broker executor for a topic that completes its load later, and it reads the
+     * current configuration at that time.
+     */
+    private void forEachTopicIncludingLoading(Consumer<Topic> consumer) {
+        topics.forEach((n, t) -> {
+            if (t.isDone()) {
+                extractTopic(t).ifPresent(consumer);
+            } else {
+                t.thenAcceptAsync(topic -> topic.ifPresent(consumer), pulsar.getExecutor());
+            }
+        });
+    }
+
     private final Map<TopicName, CompletableFuture<Void>> publishTraceStarts = new HashMap<>();
     private final Object brokerTraceLock = new Object();
     private volatile PublishTraceRule brokerTraceRule;
@@ -3904,7 +3921,7 @@ public class BrokerService implements Closeable {
 
     private void updateMaxPublishRatePerTopicInMessages() {
         this.pulsar().getExecutor().execute(() ->
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerPublishRate();
                     ((AbstractTopic) topic).updatePublishRateLimiter();
@@ -3914,7 +3931,7 @@ public class BrokerService implements Closeable {
 
     private void updateSubscribeRate() {
         this.pulsar().getExecutor().execute(() ->
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof PersistentTopic) {
                     ((PersistentTopic) topic).updateBrokerSubscribeRate();
                     ((PersistentTopic) topic).updateSubscribeRateLimiter();
@@ -3935,7 +3952,7 @@ public class BrokerService implements Closeable {
     private void updateTopicMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerDispatchRate();
                     ((AbstractTopic) topic).updateDispatchRateLimiter();
@@ -3994,7 +4011,7 @@ public class BrokerService implements Closeable {
 
     private void updateDispatchPauseOnAckStatePersistentEnabled() {
         this.pulsar().getExecutor().execute(() -> {
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof PersistentTopic) {
                     // Update policies.
                     PersistentTopic persistentTopic = (PersistentTopic) topic;
@@ -4007,7 +4024,7 @@ public class BrokerService implements Closeable {
     private void updateBrokerSubscriptionTypesEnabled(Object subscriptionTypesEnabled) {
         this.pulsar().getExecutor().execute(() -> {
             // update subscriptionTypesEnabled
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerSubscriptionTypesEnabled();
                 }
@@ -4063,7 +4080,7 @@ public class BrokerService implements Closeable {
     }
 
     private void updateBrokerInactiveTopicPolicies() {
-        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+        this.pulsar().getExecutor().execute(() -> forEachTopicIncludingLoading(topic -> {
             if (topic instanceof AbstractTopic abstractTopic) {
                 abstractTopic.updateBrokerInactiveTopicPolicies();
             }
@@ -4073,7 +4090,7 @@ public class BrokerService implements Closeable {
     private void updateSubscriptionMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic subscription
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerSubscriptionDispatchRate();
                 }
@@ -4090,7 +4107,7 @@ public class BrokerService implements Closeable {
     private void updateReplicatorMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic Replicator in Geo-replication
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                     if (topic instanceof AbstractTopic) {
                         ((AbstractTopic) topic).updateBrokerReplicatorDispatchRate();
                     }
@@ -4107,7 +4124,7 @@ public class BrokerService implements Closeable {
         this.pulsar().getExecutor().execute(() -> {
             // update managed-ledger config of each topic
 
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 try {
                     if (topic instanceof PersistentTopic) {
                         PersistentTopic persistentTopic = (PersistentTopic) topic;
@@ -4583,6 +4600,11 @@ public class BrokerService implements Closeable {
             baseTopicName = topicName;
         }
         return topicOrderedExecutor.chooseThread(baseTopicName);
+    }
+
+    @VisibleForTesting
+    Map<String, CompletableFuture<Optional<Topic>>> getTopicsMap() {
+        return topics;
     }
 
     @VisibleForTesting
