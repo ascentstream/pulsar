@@ -396,7 +396,7 @@ public class LookupProxyHandler {
                         .whenComplete((result, error) ->
                                 releaseLookupConnection(connectionPool, clientCnx, clientRequestId)))
                 .exceptionally(ex -> {
-                    writeAndFlush(Commands.newError(clientRequestId, getServerError(ex), ex.getMessage()));
+                    writeAndFlush(Commands.newError(clientRequestId, getTopicListServerError(ex), ex.getMessage()));
                     return null;
                 });
     }
@@ -591,6 +591,19 @@ public class LookupProxyHandler {
             responseError = ServerError.ServiceNotReady;
         }
         return responseError;
+    }
+
+    /**
+     * Preserve non-retriable errors for oversized topic lists and invalid subscription patterns.
+     */
+    private ServerError getTopicListServerError(Throwable error) {
+        if (FutureUtil.unwrapCompletionException(error) instanceof PulsarClientException clientException) {
+            ServerError code = ClientCnx.revertClientExToErrorCode(clientException);
+            if (code == ServerError.NotAllowedError || code == ServerError.InvalidTopicName) {
+                return code;
+            }
+        }
+        return getServerError(error);
     }
 
     private void writeAndFlush(ByteBuf cmd) {
