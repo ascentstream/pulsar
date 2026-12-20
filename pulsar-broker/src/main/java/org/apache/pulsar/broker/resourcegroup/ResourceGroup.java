@@ -37,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
@@ -333,7 +334,28 @@ public class ResourceGroup implements AutoCloseable{
 
     // Transport manager mandated op.
     public void rgResourceUsageListener(String broker, ResourceUsage resourceUsage) {
-        this.getUsageFromMonitoredEntity(resourceUsage, broker);
+        deletionLock.readLock().lock();
+        try {
+            if (deleted) {
+                return;
+            }
+            this.getUsageFromMonitoredEntity(resourceUsage, broker);
+        } finally {
+            deletionLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Marks this resource group as deleted: remote usage reports that arrive after this method has returned are
+     * ignored, and the reports that were being applied have completed.
+     */
+    void markDeleted() {
+        deletionLock.writeLock().lock();
+        try {
+            deleted = true;
+        } finally {
+            deletionLock.writeLock().unlock();
+        }
     }
 
     private MonitoringKey getMonitoringKey(ResourceGroupMonitoringClass monClass, String remoteCluster) {
@@ -913,6 +935,13 @@ public class ResourceGroup implements AutoCloseable{
     // Blobs required for transport manager's resource-usage register/unregister ops.
     ResourceUsageConsumer ruConsumer;
     ResourceUsagePublisher ruPublisher;
+
+    // Set by markDeleted() once the resource group has been deleted. Remote usage reports delivered afterwards are
+    // ignored: the transport manager can still hand a report to a consumer it looked up before the consumer was
+    // unregistered. A report holds the read lock while it is applied, so markDeleted() also waits for the reports
+    // that are in flight, and none of them can touch the metrics after it has returned.
+    private final ReentrantReadWriteLock deletionLock = new ReentrantReadWriteLock();
+    private boolean deleted;
 
     // The creator resource-group-service [ToDo: remove later with a strict singleton ResourceGroupService]
     ResourceGroupService rgs;
