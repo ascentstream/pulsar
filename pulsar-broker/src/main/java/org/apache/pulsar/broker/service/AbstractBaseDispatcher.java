@@ -68,7 +68,6 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
             .register();
 
     protected final ServiceConfiguration serviceConfig;
-    protected final boolean dispatchThrottlingOnBatchMessageEnabled;
     private final LongAdder filterProcessedMsgs = new LongAdder();
     private final LongAdder filterAcceptedMsgs = new LongAdder();
     private final LongAdder filterRejectedMsgs = new LongAdder();
@@ -84,7 +83,6 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     protected AbstractBaseDispatcher(Subscription subscription, ServiceConfiguration serviceConfig) {
         super(subscription);
         this.serviceConfig = serviceConfig;
-        this.dispatchThrottlingOnBatchMessageEnabled = serviceConfig.isDispatchThrottlingOnBatchMessageEnabled();
     }
 
 
@@ -397,7 +395,8 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                                                       long totalMessagesSent, long totalBytesSent) {
         if (serviceConfig.isDispatchThrottlingOnNonBacklogConsumerEnabled()
                 || (cursor != null && !cursor.isActive())) {
-            long permits = dispatchThrottlingOnBatchMessageEnabled ? totalEntries : totalMessagesSent;
+            long permits = serviceConfig.isDispatchThrottlingOnBatchMessageEnabled()
+                    ? totalEntries : totalMessagesSent;
             topic.getBrokerDispatchRateLimiter().ifPresent(rateLimiter ->
                     rateLimiter.consumeDispatchQuota(permits, totalBytesSent));
             topic.getDispatchRateLimiter().ifPresent(rateLimter ->
