@@ -3598,6 +3598,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public void closeProducer(Producer producer) {
+        CompletableFuture<Producer> producerFuture = producers.get(producer.getProducerId());
+        if (producerFuture != null && !producerFuture.isDone()) {
+            // The create request has no answer yet. A client that receives the close command first ignores that
+            // answer, and reconnects without the topic epoch of the answer.
+            producerFuture.whenCompleteAsync((created, ex) -> {
+                if (created == producer) {
+                    closeProducer(producer);
+                }
+            }, ctx.executor());
+            return;
+        }
         closeProducer(producer, Optional.empty());
     }
 
