@@ -32,6 +32,10 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.BytesAndMessagesCount;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.PerBrokerUsageStats;
@@ -43,6 +47,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.apache.pulsar.common.policies.data.DispatchRate;
 import org.awaitility.Awaitility;
 import org.slf4j.Logger;
@@ -1113,5 +1118,39 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+
+    /**
+     * resourceGroupDelete() clears the publish limiter of the group before it removes the group from the map. The
+     * periodic quota calculation must not fail with a NullPointerException when it visits the group in that window.
+     */
+    @Test
+    public void testQuotaCalculationSkipsResourceGroupBeingDeleted() throws Exception {
+        final String deletingRgName = "rg-being-deleted";
+        final String holderRgName = "rg-holder";
+        final String holderTenantName = "holder-tenant";
+
+        // The periodic calculation only runs while some tenant or namespace uses a resource group.
+        rgs.resourceGroupCreate(holderRgName, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        rgs.registerTenant(holderRgName, holderTenantName);
+        rgs.resourceGroupCreate(deletingRgName, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        try (TestLogAppender appender = TestLogAppender.create(ResourceGroupService.class)) {
+            // The state of a group between the two first statements of resourceGroupDelete().
+            rgs.getResourceGroupInternal(deletingRgName).resourceGroupPublishLimiter = null;
+
+            rgs.calculateQuotaForAllResourceGroups();
+
+            final List<String> errors = appender.getEvents().stream()
+                    .filter(e -> ResourceGroupService.class.getName().equals(e.getLoggerName()))
+                    .filter(e -> e.getLevel().isMoreSpecificThan(Level.ERROR))
+                    .map(e -> e.getMessage().getFormattedMessage() + "; exception="
+                            + e.getThrown())
+                    .collect(Collectors.toList());
+            Assert.assertTrue(errors.isEmpty(), "The quota calculation failed: " + errors);
+        } finally {
+            rgs.resourceGroupDelete(deletingRgName);
+            rgs.unRegisterTenant(holderRgName, holderTenantName);
+            rgs.resourceGroupDelete(holderRgName);
+        }
+    }
 
 }

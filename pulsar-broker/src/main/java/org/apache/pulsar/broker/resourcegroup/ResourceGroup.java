@@ -562,7 +562,12 @@ public class ResourceGroup implements AutoCloseable{
                             }
                             break;
                         case Publish:
-                            this.resourceGroupPublishLimiter.update(newQuota);
+                            // resourceGroupDelete clears the limiter before it removes the group from the map, and the
+                            // periodic quota calculation may still visit the group in between. There is nothing to
+                            // update for such a group.
+                            if (this.resourceGroupPublishLimiter != null) {
+                                this.resourceGroupPublishLimiter.update(newQuota);
+                            }
                             break;
                         case Dispatch:
                             ResourceGroupRateLimiterManager.updateDispatchRateLimiter(resourceGroupDispatchLimiter,
@@ -985,7 +990,7 @@ public class ResourceGroup implements AutoCloseable{
 
     // Publish rate limiter for the resource group
     @Getter
-    protected ResourceGroupPublishLimiter resourceGroupPublishLimiter;
+    protected volatile ResourceGroupPublishLimiter resourceGroupPublishLimiter;
 
     @Getter
     private final ResourceGroupDispatchLimiter resourceGroupReplicationDispatchLimiter;
