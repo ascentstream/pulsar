@@ -2760,6 +2760,26 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                                 Semaphore lookupSemaphore,
                                                                 boolean enableSubscriptionPatternEvaluation,
                                                                 int maxSubscriptionPatternLength) {
+        // Validate the pattern before the topic list is read, so that an invalid pattern is answered with the
+        // non-retriable InvalidTopicName and not with the retriable MetadataError of the failure branch below.
+        // The compiled pattern is not kept: a request that waits for memory permits must not retain it, it is
+        // fetched from the cache again when the topics are filtered.
+        final boolean filterByPattern = enableSubscriptionPatternEvaluation && topicsPattern.isPresent()
+                && topicsPattern.get().length() <= maxSubscriptionPatternLength;
+        if (filterByPattern) {
+            try {
+                service.getTopicsPatternCache().get(topicsPattern.get(),
+                        conf.getTopicsPatternRegexImplementation());
+            } catch (Exception e) {
+                log.warn("[{}] Error GetTopicsOfNamespace: invalid pattern, namespace: {}, requestId: {}, "
+                        + "topicsPattern: {}", remoteAddress, namespace, requestId, topicsPattern.get(), e);
+                commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                        "Invalid topics pattern: " + e.getMessage());
+                lookupSemaphore.release();
+                return;
+            }
+        }
+
         BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
         TopicListSizeResultCache.ResultHolder
                 listSizeHolder = service.getTopicListSizeResultCache().getTopicListSize(namespaceName.toString(), mode);
@@ -2778,7 +2798,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                 List<String> filteredTopics = topics;
 
                                                 if (enableSubscriptionPatternEvaluation && topicsPattern.isPresent()) {
-                                                    if (topicsPattern.get().length() <= maxSubscriptionPatternLength) {
+                                                    if (filterByPattern) {
                                                         filterTopics = true;
                                                         TopicsPattern.RegexImplementation regexImpl =
                                                                 conf.getTopicsPatternRegexImplementation();
