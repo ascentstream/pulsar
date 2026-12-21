@@ -2418,7 +2418,13 @@ public class BrokerService implements Closeable {
                             context.finish(TopicLoadingStage.OPEN_ML);
                             if (!createIfMissing && exception instanceof ManagedLedgerNotFoundException) {
                                 // We were just trying to load a topic and the topic doesn't exist
-                                pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+                                try {
+                                    pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+                                } catch (RejectedExecutionException e) {
+                                    // The Pulsar executor is shut down while the broker is closing. Remove the
+                                    // entry inline so that the futures below are always completed.
+                                    topics.remove(topic, topicFuture);
+                                }
                                 topicFuture.complete(Optional.empty());
                             } else {
                                 context.setTopicLoadFailureReason(TopicLoadFailureReason.FAILED_LOAD_ML);
