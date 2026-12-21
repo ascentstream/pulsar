@@ -151,10 +151,19 @@ public class ResourceGroup implements AutoCloseable{
         log.info("attaching topic dispatch rate limiter {} to {}", this.resourceGroupDispatchLimiter, rgName);
     }
 
-    protected void updateResourceGroup(org.apache.pulsar.common.policies.data.ResourceGroup rgConfig) {
+    /**
+     * Applies the config to the group.
+     *
+     * @return false if the group is being deleted (its publish limiter is already cleared), true otherwise
+     */
+    protected boolean updateResourceGroup(org.apache.pulsar.common.policies.data.ResourceGroup rgConfig) {
         synchronized (this) {
             if (isClosed) {
-                return;
+                return true;
+            }
+            // resourceGroupDelete clears the limiter before it removes the group from the map.
+            if (this.resourceGroupPublishLimiter == null) {
+                return false;
             }
             updateMonitoringClassFieldsMap(rgConfig);
             BytesAndMessagesCount pubBmc = new BytesAndMessagesCount();
@@ -162,6 +171,7 @@ public class ResourceGroup implements AutoCloseable{
             pubBmc.bytes = rgConfig.getPublishRateInBytes() == null ? -1 : rgConfig.getPublishRateInBytes();
             this.resourceGroupPublishLimiter.update(pubBmc);
             updateReplicationDispatchLimiters(rgConfig);
+            return true;
         }
     }
 
@@ -589,9 +599,13 @@ public class ResourceGroup implements AutoCloseable{
         }
     }
 
+    /**
+     * @return the publish rate of the limiter, or null if the group is being deleted (its limiter is already cleared)
+     */
     protected BytesAndMessagesCount getRgPublishRateLimiterValues() {
         BytesAndMessagesCount retVal;
-        retVal = this.resourceGroupPublishLimiter.getResourceGroupPublishValues();
+            final var publishLimiter = this.resourceGroupPublishLimiter;
+            retVal = publishLimiter == null ? null : publishLimiter.getResourceGroupPublishValues();
         return retVal;
     }
 
