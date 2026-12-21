@@ -469,6 +469,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                                 brokerService.removeTopicFromCache(NonPersistentTopic.this);
                                 unregisterTopicPolicyListener();
                                 closeResourceGroupLimiter();
+                                closeEntryFilters();
                                 log.info("[{}] Topic deleted", topic);
                                 deleteFuture.complete(null);
                             });
@@ -547,15 +548,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             subscriptions.forEach((s, sub) -> futures.add(sub.close(false, Optional.empty())));
         }
 
-        if (entryFilters != null) {
-            entryFilters.getRight().forEach(filter -> {
-                try {
-                    filter.close();
-                } catch (Throwable e) {
-                    log.warn("Error shutting down entry filter {}", filter, e);
-                }
-            });
-        }
+        closeEntryFilters();
 
         CompletableFuture<Void> clientCloseFuture =
                 closeWithoutWaitingClientDisconnect ? CompletableFuture.completedFuture(null)
