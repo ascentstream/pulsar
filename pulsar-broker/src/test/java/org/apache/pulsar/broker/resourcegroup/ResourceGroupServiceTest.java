@@ -34,6 +34,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.BytesAndMessagesCount;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.PerBrokerUsageStats;
@@ -498,6 +500,32 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(rgs.getTopicToReplicatorsMap().size(), 0);
 
         rgs.resourceGroupDelete(rgName);
+    }
+
+    @Test
+    public void testRemoteUsageLogKeepsPreviousReport() throws Exception {
+        String name = "rg-usage-log";
+        ResourceGroup group = new ResourceGroup(rgs, name, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        var logger = LogManager.getLogger(ResourceGroupService.class);
+        Level previous = logger.getLevel();
+        Configurator.setLevel(logger.getName(), Level.DEBUG);
+        try (TestLogAppender appender = TestLogAppender.create(ResourceGroupService.class)) {
+            ResourceUsage report = new ResourceUsage();
+            report.setPublish().setBytesPerPeriod(100).setMessagesPerPeriod(2);
+            group.rgResourceUsageListener("broker-1", report);
+            report.getPublish().setBytesPerPeriod(350).setMessagesPerPeriod(7);
+            group.rgResourceUsageListener("broker-1", report);
+
+            var updates = appender.getEvents().stream()
+                    .map(event -> event.getMessage().getFormattedMessage())
+                    .filter(message -> message.startsWith("resourceUsageListener for RG=" + name + ":"))
+                    .toList();
+            Assert.assertEquals(updates.size(), 2);
+            Assert.assertTrue(updates.get(0).endsWith("bytes=100 (old =-1), messages=2 (old=-1)"), updates.get(0));
+            Assert.assertTrue(updates.get(1).endsWith("bytes=350 (old =100), messages=7 (old=2)"), updates.get(1));
+        } finally {
+            Configurator.setLevel(logger.getName(), previous);
+        }
     }
 
     /**

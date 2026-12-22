@@ -820,6 +820,11 @@ public class ResourceGroup implements AutoCloseable{
 
         monitoringKeyList.forEach((key) -> updateUsageFromOtherBrokers(key, monEntity -> {
             monEntity.usageFromOtherBrokersLock.lock();
+            // The previous report of this broker, if it is still known. It is read before the entry is updated
+            // in place, so that the log below keeps the values that are being replaced.
+            PerBrokerUsageStats previousStats = monEntity.usageFromOtherBrokers.getIfPresent(broker);
+            long oldByteCount = previousStats != null ? previousStats.usedValues.bytes : -1;
+            long oldMessageCount = previousStats != null ? previousStats.usedValues.messages : -1;
             PerBrokerUsageStats usageStats = monEntity.usageFromOtherBrokers.get(broker, (__) -> {
                 PerBrokerUsageStats perBrokerUsageStats = new PerBrokerUsageStats();
                 perBrokerUsageStats.usedValues = new BytesAndMessagesCount();
@@ -864,6 +869,12 @@ public class ResourceGroup implements AutoCloseable{
                 rgRemoteUsageReportsMessagesGauge.labels(this.ruConsumer.getID(), monitoringClass, broker,
                                 remoteCluster)
                         .set(newMessageCount);
+                if (log.isDebugEnabled()) {
+                    log.debug("resourceUsageListener for RG={}: updated {} stats for broker={} "
+                                    + "with bytes={} (old ={}), messages={} (old={})",
+                            this.resourceGroupName, key.getResourceGroupMonitoringClass(), broker,
+                            newByteCount, oldByteCount, newMessageCount, oldMessageCount);
+                }
             } finally {
                 monEntity.usageFromOtherBrokersLock.unlock();
             }
