@@ -2555,10 +2555,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private CompletableFuture<Void> checkShadowReplication() {
-        if (CollectionUtils.isEmpty(shadowTopics)) {
+        final var configuredShadowTopics = CollectionUtils.emptyIfNull(shadowTopics);
+        if (configuredShadowTopics.isEmpty() && shadowReplicators.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
-        List<String> configuredShadowTopics = shadowTopics;
         int newMessageTTLInSeconds = topicPolicies.getMessageTTLInSeconds().get();
 
         if (log.isDebugEnabled()) {
@@ -5566,7 +5566,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         // The component "EntryFilters" is update in the method "updateTopicPolicy(data)".
         //   see more detail: https://github.com/apache/pulsar/pull/19364.
         updateTopicPolicy(policies);
-        shadowTopics = policies.getShadowTopics();
+        if (!policies.isGlobalPolicies()) {
+            shadowTopics = policies.getShadowTopics();
+        }
         checkReplicatedSubscriptionControllerState();
 
         // Apply policies for components(not contains the specified policies which only defined in namespace policies).
