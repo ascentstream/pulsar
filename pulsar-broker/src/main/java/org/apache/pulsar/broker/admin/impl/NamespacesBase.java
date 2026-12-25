@@ -2551,7 +2551,7 @@ public abstract class NamespacesBase extends AdminResource {
         validateOffloadPolicies(offloadPolicies);
 
         try {
-            namespaceResources().setPoliciesAsync(namespaceName, policies -> {
+            updatePoliciesAsync(namespaceName, policies -> {
                 policies.offload_policies = offloadPolicies;
                 mergeOffloadThresholdsForCompatibility(policies);
                 return policies;
@@ -2566,14 +2566,12 @@ public abstract class NamespacesBase extends AdminResource {
                             namespaceName,
                             e);
                 }
-                asyncResponse.resume(new RestException(e));
+                resumeAsyncResponseExceptionally(asyncResponse, e);
                 return null;
             });
         } catch (Exception e) {
             log.error("[{}] Failed to update offload configuration for namespace {}", clientAppId(), namespaceName, e);
-            asyncResponse.resume(e.getCause() instanceof NotFoundException
-                    ? new RestException(Status.CONFLICT, "Concurrent modification")
-                    : new RestException(e));
+            resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
 
@@ -2581,7 +2579,7 @@ public abstract class NamespacesBase extends AdminResource {
         validateNamespacePolicyOperation(namespaceName, PolicyName.OFFLOAD, PolicyOperation.WRITE);
         validatePoliciesReadOnlyAccess();
         try {
-            namespaceResources().setPoliciesAsync(namespaceName, (policies) -> {
+            updatePoliciesAsync(namespaceName, (policies) -> {
                 // Remove new offload policies.
                 policies.offload_policies = null;
                 // Remove the old offload policies thresholds.
@@ -2599,9 +2597,7 @@ public abstract class NamespacesBase extends AdminResource {
                             namespaceName,
                             e);
                 }
-                asyncResponse.resume(e.getCause() instanceof NotFoundException
-                        ? new RestException(Status.CONFLICT, "Concurrent modification")
-                        : new RestException(e));
+                resumeAsyncResponseExceptionally(asyncResponse, e);
                 return null;
             });
         } catch (Exception e) {
