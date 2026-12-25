@@ -22,6 +22,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -108,9 +110,8 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest  {
         assertEquals(gotRgNames, expectedRgNames);
 
         // delete a non existent resourcegroup
-        assertThatThrownBy(() -> {
-            admin.resourcegroups().getResourceGroup("test-resourcegroup-invalid");
-        }).isInstanceOf(PulsarAdminException.class);
+        expectThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.resourcegroups().deleteResourceGroup("test-resourcegroup-invalid"));
 
         // delete the ResourceGroups we created.
         Iterator<String> rgIterator = expectedRgNames.iterator();

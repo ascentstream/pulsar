@@ -217,6 +217,8 @@ public abstract class ResourceGroupsBase extends AdminResource {
             }
             resourceGroupResources().deleteResourceGroup(rgName);
             log.info("[{}] Deleted ResourceGroup {}", clientAppId(), rgName);
+        } catch (MetadataStoreException.NotFoundException e) {
+            throw new RestException(Response.Status.NOT_FOUND, "ResourceGroup does not exist");
         } catch (Exception e) {
             log.error("[{}] Failed to delete ResourceGroup {}.", clientAppId(), rgName, e);
             throw new RestException(e);
