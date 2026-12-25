@@ -2555,7 +2555,7 @@ public class PersistentTopicsBase extends AdminResource {
                             if (numPartitions > 0) {
                                 final CompletableFuture<Void> future = new CompletableFuture<>();
                                 final AtomicInteger count = new AtomicInteger(numPartitions);
-                                final AtomicInteger failureCount = new AtomicInteger(0);
+                                final AtomicInteger conflictCount = new AtomicInteger(0);
                                 final AtomicReference<Throwable> partitionException = new AtomicReference<>();
 
                                 // Create the subscription on each partition
@@ -2570,8 +2570,8 @@ public class PersistentTopicsBase extends AdminResource {
                                                         // fail the operation on unknown exception or
                                                         // if all the partitioned failed due to
                                                         // subscription-already-exist
-                                                        if (failureCount.incrementAndGet() == numPartitions
-                                                                || !(ex instanceof ConflictException)) {
+                                                        if (!(ex instanceof ConflictException)
+                                                                || conflictCount.incrementAndGet() == numPartitions) {
                                                             partitionException.set(ex);
                                                         }
                                                     }
