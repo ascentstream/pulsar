@@ -376,6 +376,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     protected final ArrayDeque<MarkDeleteEntry> pendingMarkDeleteOps = new ArrayDeque<>();
+    // Guarded by pendingMarkDeleteOps. Set by a close that overlaps position writes that fell back to the cursor
+    // z-node, and completed once the submitted mark-deletes have finished.
+    private CompletableFuture<Void> submittedMarkDeletesFinished;
     private static final AtomicIntegerFieldUpdater<ManagedCursorImpl> PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER =
         AtomicIntegerFieldUpdater.newUpdater(ManagedCursorImpl.class, "pendingMarkDeletedSubmittedCount");
     @SuppressWarnings("unused")
@@ -3596,7 +3599,19 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public void asyncClose(final AsyncCallbacks.CloseCallback callback, final Object ctx) {
-        boolean alreadyClosing = !trySetStateToClosing();
+        CompletableFuture<Void> readyToPersist = CompletableFuture.completedFuture(null);
+        boolean alreadyClosing;
+        synchronized (pendingMarkDeleteOps) {
+            State previousState = trySetStateToClosing();
+            alreadyClosing = previousState.isClosed();
+            if (previousState == State.NoLedger && PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.get(this) > 0) {
+                // A write to the cursor ledger failed and the position is being written to the cursor z-node instead.
+                // The closing write replaces the same z-node, so it needs the version that this write results in.
+                // Writes in progress to a working cursor ledger don't change the z-node: don't wait for bookies.
+                submittedMarkDeletesFinished = new CompletableFuture<>();
+                readyToPersist = submittedMarkDeletesFinished;
+            }
+        }
         if (alreadyClosing) {
             log.info("[{}] [{}] State is already closed", ledger.getName(), name);
             callback.closeComplete(ctx);
@@ -3604,6 +3619,10 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         closeWaitingCursor();
         setInactive();
+        readyToPersist.thenRun(() -> persistPositionAndCompleteClose(callback, ctx));
+    }
+
+    private void persistPositionAndCompleteClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
         persistPositionWhenClosing(lastMarkDeleteEntry.newPosition, lastMarkDeleteEntry.properties,
                 new AsyncCallbacks.CloseCallback(){
 
@@ -3796,11 +3815,10 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     /**
      * Try set {@link #state} to {@link State#Closing}.
-     * @return false if the {@link #state} already is {@link State#Closing} or {@link State#Closed}.
+     * @return the previous state. The state was not changed if that one is closed already.
      */
-    private boolean trySetStateToClosing() {
-        State previousState = changeStateIfNotClosed(State.Closing);
-        return !previousState.isClosed();
+    private State trySetStateToClosing() {
+        return changeStateIfNotClosed(State.Closing);
     }
 
     private List<MarkDeleteEntry> drainPendingMarkDeletes() {
@@ -4279,6 +4297,11 @@ public class ManagedCursorImpl implements ManagedCursor {
                 // matching the rollover/reset GC convention.
                 deleteObsoleteCursorLedgersAfterLegacyPersist();
             } else {
+                // If we've had a write error, the ledger will be automatically closed, we need to create a new one,
+                // in the meantime the mark-delete will be queued.
+                // Do this before checking for a close: a close that starts later finds NoLedger and waits for the
+                // write to the metadata store below.
+                STATE_UPDATER.compareAndSet(ManagedCursorImpl.this, State.Open, State.NoLedger);
                 if (!ignoreClosedStateAfterFailure && state.isClosed()) {
                     // After closed the cursor, the in-progress persistence task will get a
                     // BKException.Code.LedgerClosedException.
@@ -4288,9 +4311,6 @@ public class ManagedCursorImpl implements ManagedCursor {
                 }
                 log.warn("[{}] Error updating cursor {} position {} in meta-ledger {}: {}", ledger.getName(), name,
                         position, lh1.getId(), BKException.getMessage(rc));
-                // If we've had a write error, the ledger will be automatically closed, we need to create a new one,
-                // in the meantime the mark-delete will be queued.
-                STATE_UPDATER.compareAndSet(ManagedCursorImpl.this, State.Open, State.NoLedger);
 
                 // Before giving up, try to persist the position in the metadata store.
                 persistPositionToMetaStore(mdEntry, persistCallback);
@@ -4631,12 +4651,21 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     void decrementPendingMarkDeleteCount() {
-        if (PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.decrementAndGet(this) == 0) {
-            if (state == State.SwitchingLedger) {
+        boolean createLedger = false;
+        CompletableFuture<Void> finished = null;
+        synchronized (pendingMarkDeleteOps) {
+            if (PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.decrementAndGet(this) == 0) {
+                finished = submittedMarkDeletesFinished;
                 // A metadata ledger switch was pending and now we can do it since we don't have any more
                 // outstanding mark-delete requests
-                createNewMetadataLedger();
+                createLedger = state == State.SwitchingLedger;
             }
+        }
+        if (createLedger) {
+            createNewMetadataLedger();
+        }
+        if (finished != null) {
+            finished.complete(null);
         }
     }
 
