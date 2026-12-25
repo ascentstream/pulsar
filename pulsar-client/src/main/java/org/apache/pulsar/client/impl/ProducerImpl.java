@@ -1440,6 +1440,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 closeInterceptors();
                 closeFuture.complete(null);
             } else {
+                closeAndClearPendingMessages();
                 closeInterceptors();
                 closeFuture.completeExceptionally(exception);
             }
