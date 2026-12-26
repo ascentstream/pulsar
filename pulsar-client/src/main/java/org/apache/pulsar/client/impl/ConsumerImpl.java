@@ -1694,6 +1694,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
             }
 
+            final int chargedPermits = ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages;
             // If the topic is non-persistent, we should not ignore any messages.
             if (this.topicName.isPersistent() && isSameEntry(msgId) && isPriorEntryIndex(messageId.getEntryId())) {
                 // We need to discard entries that were prior to startMessageId
@@ -1709,7 +1710,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // permit per message, minus the batch indexes it reports as already acked via ackSet (set
                 // bits are the still-unacked indexes). An undecryptable batch can also reach this block;
                 // for the plain and chunked cases there is no ackSet and numMessages is 1.
-                final int chargedPermits = ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages;
                 increaseAvailablePermits(cnx, chargedPermits);
                 return;
             }
@@ -1735,10 +1735,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         message.release();
                         // The message is skipped due to reaching the max redelivery count,
                         // so we need to increase the available permits
-                        increaseAvailablePermits(cnx);
+                        increaseAvailablePermits(cnx, chargedPermits);
                         return;
                     }
                 }
+            }
+            if (chargedPermits > 1) {
+                // An undecryptable batch is delivered as one message, so normal processing returns one permit.
+                increaseAvailablePermits(cnx, chargedPermits - 1);
             }
             executeNotifyCallback(message);
         } else {
