@@ -216,7 +216,7 @@ public abstract class ResourceGroupsBase extends AdminResource {
                 pulsar().getResourceGroupServiceManager().checkResourceGroupInUse(rgName);
             } catch (PulsarAdminException e) {
                 log.error("[{}] Check if ResourceGroup {} is in use: {}", clientAppId(), rgName, e);
-                throw new RestException(Response.Status.PRECONDITION_FAILED,
+                throw new RestException(Response.Status.CONFLICT,
                         "ResourceGroup is in use");
             }
             resourceGroupResources().deleteResourceGroup(rgName);

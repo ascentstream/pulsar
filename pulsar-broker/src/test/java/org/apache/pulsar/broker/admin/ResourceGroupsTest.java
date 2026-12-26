@@ -140,15 +140,14 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest  {
         admin.namespaces().setNamespaceResourceGroup(testNameSpace, "test-resourcegroup-three");
         Awaitility.await().untilAsserted(() -> assertNotNull(pulsar.getResourceGroupServiceManager()
                 .getNamespaceResourceGroup(NamespaceName.get(testNameSpace))));
-        // try deleting the resourcegroup, should fail
-        assertThatThrownBy(() -> {
-            admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three");
-        }).isInstanceOf(PulsarAdminException.class);
-
+        PulsarAdminException.ConflictException error = expectThrows(PulsarAdminException.ConflictException.class,
+                () -> admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three"));
+        assertEquals(error.getStatusCode(), 409);
         // remove resourcegroup from namespace
         admin.namespaces().removeNamespaceResourceGroup(testNameSpace);
         Awaitility.await().untilAsserted(() -> assertNull(pulsar.getResourceGroupServiceManager()
                 .getNamespaceResourceGroup(NamespaceName.get(testNameSpace))));
+        admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three");
 
         admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three");
     }
