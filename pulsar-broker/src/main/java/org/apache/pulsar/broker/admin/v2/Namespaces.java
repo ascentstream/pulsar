@@ -3166,7 +3166,7 @@ public class Namespaces extends NamespacesBase {
             StreamingOutput output = (outputStream) -> {
                 try {
                     OutputStreamWriter out = new OutputStreamWriter(outputStream, StandardCharsets.UTF_8);
-                    out.append("{objects:[\n");
+                    out.append("{\"objects\":[\n");
                     internalScanOffloadedLedgers(policies, new OffloaderObjectsScannerUtils.ScannerResultSink() {
                         boolean first = true;
                         @Override
@@ -3174,7 +3174,7 @@ public class Namespaces extends NamespacesBase {
                             if (!first) {
                                 out.write(',');
                             } else {
-                                first = true;
+                                first = false;
                             }
                             String json = objectWriter().writeValueAsString(data);
                             out.write(json);
@@ -3182,7 +3182,7 @@ public class Namespaces extends NamespacesBase {
 
                         @Override
                         public void finished(int total, int errors, int unknown) throws Exception {
-                            out.append("]\n");
+                            out.append("],\n");
                             out.append("\"total\": " + total + ",\n");
                             out.append("\"errors\": " + errors + ",\n");
                             out.append("\"unknown\": " + unknown + "\n");
