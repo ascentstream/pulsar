@@ -882,12 +882,41 @@ public class ManagedCursorImpl implements ManagedCursor {
                 rollBackToMetadataPosition(info, rollbackProperties, callback);
                 return;
             }
-            if (recovered != null && !recovered.isLegacy()) {
-                applyRecoveredCheckpoint(recovered, info, lh, cursorProperties, callback);
-                return;
+            // Set as soon as the recovered state is applied: an exception thrown by the callback that reports it
+            // must not turn the completed recovery into a failed one.
+            AtomicBoolean recoveredStateApplied = new AtomicBoolean();
+            VoidCallback appliedCallback = new VoidCallback() {
+                @Override
+                public void operationComplete() {
+                    recoveredStateApplied.set(true);
+                    callback.operationComplete();
+                }
+
+                @Override
+                public void operationFailed(ManagedLedgerException exception) {
+                    recoveredStateApplied.set(true);
+                    callback.operationFailed(exception);
+                }
+            };
+            try {
+                if (recovered != null && !recovered.isLegacy()) {
+                    applyRecoveredCheckpoint(recovered, info, lh, cursorProperties, appliedCallback);
+                } else {
+                    byte[] legacyBytes = recovered != null ? recovered.legacyBytes() : lastEntryBytes;
+                    applyLegacyPositionInfo(legacyBytes, info, lh, cursorProperties, appliedCallback);
+                }
+            } catch (Exception e) {
+                if (recoveredStateApplied.get()) {
+                    throw new IllegalStateException(e);
+                }
+                log.warn("[{}] [{}] Failed to apply the recovered cursor state, ledgerId: {}", ledger.getName(), name,
+                        cursorLedgerId, e);
+                // Recovery owns the handle until recoveredCursor transfers it to the cursor.
+                if (cursorLedger != lh) {
+                    ManagedLedgerImpl.closeReadHandleAsync(lh, log);
+                }
+                callback.operationFailed(new ManagedLedgerException(e));
             }
-            byte[] legacyBytes = recovered != null ? recovered.legacyBytes() : lastEntryBytes;
-            applyLegacyPositionInfo(legacyBytes, info, lh, cursorProperties, callback);
         });
     }
 
