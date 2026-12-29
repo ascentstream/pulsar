@@ -785,8 +785,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                     }
                                     return;
                                 }
-                                cursor.setActive();
-                                addCursor(cursor);
 
                                 if (cursorCount.decrementAndGet() == 0) {
                                     // The initialization is now completed, register the jmx mbean
