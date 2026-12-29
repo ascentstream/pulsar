@@ -645,10 +645,8 @@ public class ResourceGroup implements AutoCloseable{
      * @return the publish rate of the limiter, or null if the group is being deleted (its limiter is already cleared)
      */
     protected BytesAndMessagesCount getRgPublishRateLimiterValues() {
-        BytesAndMessagesCount retVal;
-            final var publishLimiter = this.resourceGroupPublishLimiter;
-            retVal = publishLimiter == null ? null : publishLimiter.getResourceGroupPublishValues();
-        return retVal;
+        final ResourceGroupPublishLimiter publishLimiter = this.resourceGroupPublishLimiter;
+        return publishLimiter == null ? null : publishLimiter.getResourceGroupPublishValues();
     }
 
     // Removes the series of the static local-usage-report counter that belong to the given resource group.

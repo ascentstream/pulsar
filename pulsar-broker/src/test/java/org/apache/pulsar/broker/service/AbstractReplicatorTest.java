@@ -56,6 +56,7 @@ import org.apache.pulsar.client.impl.ProducerBuilderImpl;
 import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
+import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
 import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
@@ -308,6 +309,8 @@ public class AbstractReplicatorTest {
         when(topic.getName()).thenReturn("persistent://tenant/ns/topic");
         when(topic.getReplicatorPrefix()).thenReturn("pulsar.repl");
         when(topic.getBrokerService()).thenReturn(broker);
+        // The replicator of this branch looks the resource group up in the hierarchy topic policies
+        when(topic.getHierarchyTopicPolicies()).thenReturn(new HierarchyTopicPolicies());
         final ManagedCursor cursor = mock(ManagedCursor.class);
         when(cursor.getName()).thenReturn("pulsar.repl.remoteCluster");
         return new GeoReplicatorInTest(topic, cursor, broker, remoteClient);

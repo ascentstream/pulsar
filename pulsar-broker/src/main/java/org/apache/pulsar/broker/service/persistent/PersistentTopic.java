@@ -33,7 +33,6 @@ import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Multimap;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.FastThreadLocal;
-import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.time.Clock;
 import java.util.ArrayList;

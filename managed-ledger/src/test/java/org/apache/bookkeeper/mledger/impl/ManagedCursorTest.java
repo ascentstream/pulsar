@@ -7651,13 +7651,14 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         cursor.readOperationCompleted();
         resetDone.get(10, TimeUnit.SECONDS);
 
-        // Reset retains the properties at admission, without the later putProperty change.
-        assertEquals(cursor.getProperties(), Map.of("a", 1L));
+        // This branch keeps the cursor properties across a reset, so the property set while the reset was queued
+        // is not lost. Upstream retains the properties at admission instead.
+        assertEquals(cursor.getProperties(), Map.of("a", 1L, "rs", 1L));
 
         ledger.close();
         ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
         ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
-        assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L));
+        assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L, "rs", 1L));
         reopenedLedger.close();
     }
 
