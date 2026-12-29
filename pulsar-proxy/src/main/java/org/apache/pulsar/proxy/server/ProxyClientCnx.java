@@ -71,7 +71,9 @@ public class ProxyClientCnx extends ClientCnx {
                 // refresh.
                 // Based on the current design, the best option is to configure the broker to accept slightly stale
                 // authentication data.
-                String commandData = binaryAuthSession.getAuthenticationData().getCommandData();
+                // An anonymous client has no authentication data.
+                AuthenticationDataSource authData = binaryAuthSession.getAuthenticationData();
+                String commandData = authData != null ? authData.getCommandData() : null;
                 if (commandData != null) {
                     clientAuthData = AuthData.of(commandData.getBytes(StandardCharsets.UTF_8));
                 }
