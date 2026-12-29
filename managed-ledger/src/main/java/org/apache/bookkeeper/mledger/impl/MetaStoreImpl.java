@@ -282,8 +282,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .thenAcceptAsync(optStat -> callback.operationComplete(null, optStat), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
