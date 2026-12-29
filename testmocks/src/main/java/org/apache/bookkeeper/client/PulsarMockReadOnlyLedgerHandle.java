@@ -109,6 +109,20 @@ class PulsarMockReadOnlyLedgerHandle extends LedgerHandle {
         return ledger.readLastAddConfirmedAndEntryAsync(entryId, timeOutInMillis, parallel);
     }
 
+    // Without these delegations, the batch reads of the real LedgerHandle run against the mocked client context
+    // and fail with a NullPointerException on the placement policy.
+
+    @Override
+    public CompletableFuture<LedgerEntries> batchReadAsync(long startEntry, int maxCount, long maxSize) {
+        return ledger.batchReadAsync(startEntry, maxCount, maxSize);
+    }
+
+    @Override
+    public CompletableFuture<LedgerEntries> batchReadUnconfirmedAsync(long startEntry, int maxCount,
+                                                                      long maxSize) {
+        return ledger.batchReadUnconfirmedAsync(startEntry, maxCount, maxSize);
+    }
+
     // Like ReadOnlyLedgerHandle: closing the view does not touch the ledger, and writes are rejected
 
     @Override
