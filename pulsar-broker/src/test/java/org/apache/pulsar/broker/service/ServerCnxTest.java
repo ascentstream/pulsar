@@ -113,6 +113,7 @@ import org.apache.pulsar.broker.auth.MockAuthenticationProvider;
 import org.apache.pulsar.broker.auth.MockAuthorizationProvider;
 import org.apache.pulsar.broker.auth.MockMultiStageAuthenticationProvider;
 import org.apache.pulsar.broker.auth.MockMutableAuthenticationProvider;
+import org.apache.pulsar.broker.authentication.AuthenticationDataAnonymous;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.apache.pulsar.broker.authentication.AuthenticationProvider;
@@ -663,11 +664,11 @@ public class ServerCnxTest {
         Object response1 = getResponse();
         assertTrue(response1 instanceof CommandConnected);
         assertEquals(serverCnx.getState(), State.Connected);
-        // Fork semantics: the anonymous-original-role branch keeps the fork's BinaryAuthSession
-        // behavior where authRole also resolves to the anonymous role.
-        assertEquals(serverCnx.getAuthRole(), anonymousUserRole);
+        // The proxy is authenticated with its own role; the anonymous role is its original principal (#26551).
+        assertEquals(serverCnx.getAuthRole(), "pass.proxy");
         assertEquals(serverCnx.getPrincipal(), anonymousUserRole);
         assertEquals(serverCnx.getOriginalPrincipal(), anonymousUserRole);
+        assertTrue(serverCnx.getOriginalAuthData() == AuthenticationDataAnonymous.INSTANCE);
         assertTrue(serverCnx.isActive());
         channel.finish();
     }
