@@ -20,8 +20,8 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.ENTRIES_ADDED_COUNTER_UPDATER;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.rawEntryConfig;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -87,7 +87,8 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testOpenNonDurableCursorAtNonExistentMessageId() throws Exception {
-        ManagedLedger ledger = factory.open("non_durable_cursor_at_non_existent_msgid", initManagedLedgerConfig(rawEntryConfig()));
+        ManagedLedger ledger =
+                factory.open("non_durable_cursor_at_non_existent_msgid", initManagedLedgerConfig(rawEntryConfig()));
         ManagedLedgerImpl mlImpl = (ManagedLedgerImpl) ledger;
 
         Position position = mlImpl.getLastPosition();
@@ -801,7 +802,8 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
 
     @Test
     void deleteNonDurableCursorWithName() throws Exception {
-        ManagedLedger ledger = factory.open("deleteManagedLedgerWithNonDurableCursor", initManagedLedgerConfig(rawEntryConfig()));
+        ManagedLedger ledger =
+                factory.open("deleteManagedLedgerWithNonDurableCursor", initManagedLedgerConfig(rawEntryConfig()));
 
         ManagedCursor c = ledger.newNonDurableCursor(PositionFactory.EARLIEST, "custom-name");
         assertEquals(Iterables.size(ledger.getCursors()), 1);

@@ -186,8 +186,8 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
 
         // This direct fixture bypasses the load entry point. Ownership is not its target; allow the pre-open
         // check explicitly so that the deduplication failure below still exercises transaction-buffer cleanup.
-        TopicLoadingContext context = TopicLoadingContext.builder().topicName(TopicName.get(topic)).createIfMissing(true)
-                .topicFuture(new CompletableFuture<>()).build();
+        TopicLoadingContext context = TopicLoadingContext.builder().topicName(TopicName.get(topic))
+                .createIfMissing(true).topicFuture(new CompletableFuture<>()).build();
         context.setOwnershipChecker(() -> CompletableFuture.completedFuture(true));
         brokerService.createPersistentTopic0(context);
 

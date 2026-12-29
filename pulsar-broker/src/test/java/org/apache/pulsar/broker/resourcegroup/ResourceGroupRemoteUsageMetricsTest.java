@@ -115,10 +115,14 @@ public class ResourceGroupRemoteUsageMetricsTest extends MockedPulsarServiceBase
         rg.rgResourceUsageListener(remoteBroker, usage);
 
         // Sanity: the per-remote-broker series exist and carry the reported values.
-        Assert.assertEquals(ResourceGroup.getRgRemoteUsageByteCount(rgName, "Publish", remoteBroker, null), 1111.0, 0.0);
-        Assert.assertEquals(ResourceGroup.getRgRemoteUsageMessageCount(rgName, "Publish", remoteBroker, null), 11.0, 0.0);
-        Assert.assertEquals(ResourceGroup.getRgRemoteUsageByteCount(rgName, "Dispatch", remoteBroker, null), 2222.0, 0.0);
-        Assert.assertEquals(ResourceGroup.getRgRemoteUsageMessageCount(rgName, "Dispatch", remoteBroker, null), 22.0, 0.0);
+        Assert.assertEquals(ResourceGroup.getRgRemoteUsageByteCount(rgName, "Publish", remoteBroker, null),
+                1111.0, 0.0);
+        Assert.assertEquals(ResourceGroup.getRgRemoteUsageMessageCount(rgName, "Publish", remoteBroker, null),
+                11.0, 0.0);
+        Assert.assertEquals(ResourceGroup.getRgRemoteUsageByteCount(rgName, "Dispatch", remoteBroker, null),
+                2222.0, 0.0);
+        Assert.assertEquals(ResourceGroup.getRgRemoteUsageMessageCount(rgName, "Dispatch", remoteBroker, null),
+                22.0, 0.0);
 
         // Delete the resource group.
         rgs.unRegisterNameSpace(rgName, ns);

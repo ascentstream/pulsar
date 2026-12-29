@@ -2762,7 +2762,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private void internalHandleGetTopicsOfNamespaceWithPolicies(String namespace, NamespaceName namespaceName,
                                                                 long requestId,
                                                                 CommandGetTopicsOfNamespace.Mode mode,
-                                                                Optional<String> topicsPattern, Optional<String> topicsHash,
+                                                                Optional<String> topicsPattern,
+                                                                Optional<String> topicsHash,
                                                                 Semaphore lookupSemaphore,
                                                                 boolean enableSubscriptionPatternEvaluation,
                                                                 int maxSubscriptionPatternLength) {
@@ -2809,7 +2810,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                         TopicsPattern.RegexImplementation regexImpl =
                                                                 conf.getTopicsPatternRegexImplementation();
                                                         filteredTopics = TopicList.filterTopics(filteredTopics,
-                                                                service.getTopicsPatternCache().get(topicsPattern.get(), regexImpl));
+                                                                service.getTopicsPatternCache()
+                                                                        .get(topicsPattern.get(), regexImpl));
                                                     } else {
                                                         log.info(
                                                                 "[{}] Subscription pattern provided [{}] was longer "
