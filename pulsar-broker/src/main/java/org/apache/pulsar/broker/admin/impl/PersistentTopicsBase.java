@@ -4125,7 +4125,6 @@ public class PersistentTopicsBase extends AdminResource {
                 return n.getReplicatorDispatchRate();
             }
             return null;
-        return null;
     }
 
     protected CompletableFuture<Void> internalSetReplicatorDispatchRate(String cluster,

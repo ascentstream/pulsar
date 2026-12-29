@@ -394,35 +394,77 @@ public class ResourceGroup implements AutoCloseable{
         return retStats;
     }
 
+    private PerMonitoringClassFields createPerMonitoringClassFields(ResourceGroupMonitoringClass monClass,
+                                                                    String remoteCluster) {
+        PerMonitoringClassFields value =
+                PerMonitoringClassFields.create(getCacheDuration());
+        switch (monClass) {
+            case Publish:
+                value.configValuesPerPeriod.bytes = rgConfig.getPublishRateInBytes() == null
+                        ? -1 : rgConfig.getPublishRateInBytes();
+                value.configValuesPerPeriod.messages = rgConfig.getPublishRateInMsgs() == null
+                        ? -1 : rgConfig.getPublishRateInMsgs();
+                break;
+            case Dispatch:
+                value.configValuesPerPeriod.bytes = rgConfig.getDispatchRateInBytes() == null
+                        ? -1 : rgConfig.getDispatchRateInBytes();
+                value.configValuesPerPeriod.messages = rgConfig.getDispatchRateInMsgs() == null
+                        ? -1 : rgConfig.getDispatchRateInMsgs();
+                break;
+            case ReplicationDispatch:
+                requireNonNull(remoteCluster, "remoteCluster cannot be null when monClass is ReplicationDispatch");
+                DispatchRate dispatchRate =
+                        rgConfig.getReplicatorDispatchRate().get(getReplicatorDispatchRateLimiterKey(remoteCluster));
+                if (dispatchRate != null) {
+                    value.configValuesPerPeriod.bytes = dispatchRate.getDispatchThrottlingRateInByte();
+                    value.configValuesPerPeriod.messages =
+                            dispatchRate.getDispatchThrottlingRateInMsg();
+                } else {
+                    value.configValuesPerPeriod.bytes = rgConfig.getReplicationDispatchRateInBytes() == null ? -1 :
+                            rgConfig.getReplicationDispatchRateInBytes();
+                    value.configValuesPerPeriod.messages = rgConfig.getReplicationDispatchRateInMsgs() == null ? -1 :
+                            rgConfig.getReplicationDispatchRateInMsgs();
+                }
+                break;
+        }
+        return value;
+    }
+
     // Drop the usage of the remote brokers that have not reported for longer than expiryMillis, so that the usage
     // they last reported does not count forever, and remove their RemoteBroker series of the remote usage counters.
     protected void removeStaleRemoteBrokerUsage(ResourceGroupMonitoringClass monClass, long expiryMillis) {
-        final PerMonitoringClassFields monEntity = this.monitoringClassFields[monClass.ordinal()];
         final long oldestValidReadTime = System.currentTimeMillis() - expiryMillis;
-        monEntity.usageFromOtherBrokersLock.lock();
-        try {
-            monEntity.usageFromOtherBrokers.entrySet().removeIf(entry -> {
-                final PerBrokerUsageStats brokerUsage = entry.getValue();
-                if (brokerUsage.lastResourceUsageReadTimeMSecsSinceEpoch >= oldestValidReadTime) {
-                    return false;
-                }
-                final String broker = entry.getKey();
-                rgRemoteUsageReportsBytes.remove(this.ruConsumer.getID(), monClass.name(), broker);
-                rgRemoteUsageReportsMessages.remove(this.ruConsumer.getID(), monClass.name(), broker);
-                if (log.isDebugEnabled()) {
-                    log.debug("removeStaleRemoteBrokerUsage for RG={}: removed the usage of broker={} for monClass={}, "
-                                    + "it has not reported for more than {} ms",
-                            this.resourceGroupName, broker, monClass, expiryMillis);
-                }
-                return true;
-            });
-        } finally {
-            monEntity.usageFromOtherBrokersLock.unlock();
-        }
-    }
-
-        }
-        return value;
+        monitoringClassFieldsMap.forEach((key, monEntity) -> {
+            if (key.getResourceGroupMonitoringClass() != monClass || monEntity.usageFromOtherBrokers == null) {
+                return;
+            }
+            monEntity.usageFromOtherBrokersLock.lock();
+            try {
+                monEntity.usageFromOtherBrokers.asMap().entrySet().removeIf(entry -> {
+                    final PerBrokerUsageStats brokerUsage = entry.getValue();
+                    if (brokerUsage.lastResourceUsageReadTimeMSecsSinceEpoch >= oldestValidReadTime) {
+                        return false;
+                    }
+                    final String broker = entry.getKey();
+                    // The usage counters and gauges are also labeled with the remote cluster of this entry.
+                    final String rgId = this.ruConsumer.getID();
+                    final String remoteCluster =
+                            key.getRemoteCluster() != null ? key.getRemoteCluster() : "";
+                    rgRemoteUsageReportsBytes.remove(rgId, monClass.name(), broker, remoteCluster);
+                    rgRemoteUsageReportsMessages.remove(rgId, monClass.name(), broker, remoteCluster);
+                    rgRemoteUsageReportsBytesGauge.remove(rgId, monClass.name(), broker, remoteCluster);
+                    rgRemoteUsageReportsMessagesGauge.remove(rgId, monClass.name(), broker, remoteCluster);
+                    if (log.isDebugEnabled()) {
+                        log.debug("removeStaleRemoteBrokerUsage for RG={}: removed the usage of broker={} for "
+                                        + "monClass={}, remoteCluster={}, it has not reported for more than {} ms",
+                                this.resourceGroupName, broker, monClass, key.getRemoteCluster(), expiryMillis);
+                    }
+                    return true;
+                });
+            } finally {
+                monEntity.usageFromOtherBrokersLock.unlock();
+            }
+        });
     }
 
     protected PerMonitoringClassFields getPerMonitoringClassFields(ResourceGroupMonitoringClass monClass,
@@ -616,13 +658,15 @@ public class ResourceGroup implements AutoCloseable{
         removeSeriesOfResourceGroup(rgLocalUsageReportCount, rgName);
     }
 
-    // Removes the per-remote-broker series of the static remote-usage counters that belong to this resource group.
-    // Called when the resource group is deleted: the counters are static, so otherwise the series would stay
-    // exported for the lifetime of the JVM.
+    // Removes the per-remote-broker series of the static remote-usage counters and gauges that belong to this
+    // resource group. Called when the resource group is deleted: they are static, so otherwise the series would
+    // stay exported for the lifetime of the JVM.
     void removeRemoteUsageMetrics() {
         final String rgName = this.getID();
         removeSeriesOfResourceGroup(rgRemoteUsageReportsBytes, rgName);
         removeSeriesOfResourceGroup(rgRemoteUsageReportsMessages, rgName);
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsBytesGauge, rgName);
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsMessagesGauge, rgName);
     }
 
     // Removes the series of a counter whose first label is the name of the given resource group. The Prometheus

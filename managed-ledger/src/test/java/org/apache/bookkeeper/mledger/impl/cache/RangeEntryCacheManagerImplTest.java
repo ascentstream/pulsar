@@ -18,7 +18,7 @@
  */
 package org.apache.bookkeeper.mledger.impl.cache;
 
-import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.rawEntryConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.doAnswer;
@@ -81,11 +81,13 @@ public class RangeEntryCacheManagerImplTest {
         ManagedLedgerImpl creating = managedLedger("creating");
         CountDownLatch constructionStarted = new CountDownLatch(1);
         CountDownLatch finishConstruction = new CountDownLatch(1);
+        // Pauses the RangeEntryCacheImpl constructor while the cache is not published yet (this fork logs through
+        // slf4j, so the interceptor lookup is used as the seam instead of the logger access)
         doAnswer(invocation -> {
             constructionStarted.countDown();
             assertThat(finishConstruction.await(10, TimeUnit.SECONDS)).isTrue();
             return null;
-        }).when(creating).getLogger();
+        }).when(creating).getManagedLedgerInterceptor();
         ExecutorService executor = Executors.newSingleThreadExecutor(new DefaultThreadFactory("cache-creation"));
         try {
             Future<EntryCache> created = executor.submit(() -> manager.getEntryCache(creating));
@@ -188,7 +190,7 @@ public class RangeEntryCacheManagerImplTest {
     private static ManagedLedgerImpl managedLedger(String name) {
         ManagedLedgerImpl ledger = mock(ManagedLedgerImpl.class);
         when(ledger.getName()).thenReturn(name);
-        when(ledger.getConfig()).thenReturn(defaultConfig());
+        when(ledger.getConfig()).thenReturn(rawEntryConfig());
         return ledger;
     }
 

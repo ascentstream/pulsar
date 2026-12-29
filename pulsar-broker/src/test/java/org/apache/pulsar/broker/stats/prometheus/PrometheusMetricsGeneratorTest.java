@@ -65,8 +65,8 @@ public class PrometheusMetricsGeneratorTest {
         @Cleanup("shutdownNow")
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
         @Cleanup
-        PrometheusMetricsGenerator generator = spy(new PrometheusMetricsGenerator(pulsar,
-                Clock.fixed(Instant.now(), ZoneOffset.UTC)));
+        PrometheusMetricsGenerator generator = spy(new PrometheusMetricsGenerator(pulsar, false, false, false,
+                false, Clock.fixed(Instant.now(), ZoneOffset.UTC)));
         AssertionError error = new AssertionError("Failed to generate metrics");
         doThrow(error).doReturn(Unpooled.EMPTY_BUFFER).when(generator).generateMetrics(List.of());
 

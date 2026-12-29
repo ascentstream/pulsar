@@ -74,11 +74,23 @@ public class PulsarCompactorSubscription extends PersistentSubscription {
      * replicated status that was set before is removed from the cursor properties.
      */
     @Override
-    public boolean setReplicated(boolean replicated) {
+    public boolean setReplicated(Boolean replicated) {
         if (replicated) {
             return false;
         }
         return super.setReplicated(false);
+    }
+
+    /**
+     * The in-memory variant, which applies the topic or namespace level replicated subscription policies, must not
+     * enable replication for the compaction subscription either.
+     */
+    @Override
+    public boolean setReplicated(Boolean replicated, boolean isPersistent) {
+        if (replicated) {
+            return false;
+        }
+        return super.setReplicated(false, isPersistent);
     }
 
     @Override

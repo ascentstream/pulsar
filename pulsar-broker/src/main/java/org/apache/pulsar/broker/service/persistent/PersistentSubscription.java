@@ -228,6 +228,7 @@ public class PersistentSubscription extends AbstractSubscription {
         if (replicated != null && replicated && cursor != null && !cursor.isDurable()) {
             return false;
         }
+        replicatedControlled = replicated;
         ServiceConfiguration config = topic.getBrokerService().getPulsar().getConfig();
         if (!config.isEnableReplicatedSubscriptions()) {
             log.warn("[{}][{}] Failed set replicated subscription status to {}, please enable the "
@@ -413,7 +414,7 @@ public class PersistentSubscription extends AbstractSubscription {
             if (!cursor.isDurable() && !nonDurableCursorCleanupStarted) {
                 // A reset also retires this subscription; consumers must look up its replacement.
                 nonDurableCursorCleanupStarted = true;
-                CompletableFuture<Void> resetFuture = inProgressResetCursorFuture;
+                CompletableFuture<Position> resetFuture = inProgressResetCursorFuture;
                 CompletableFuture<Void> resetComplete = resetFuture == null
                         ? CompletableFuture.completedFuture(null)
                         : resetFuture.handle((ignored, error) -> null);
@@ -1888,4 +1889,9 @@ public class PersistentSubscription extends AbstractSubscription {
     }
 
     private static final Logger log = LoggerFactory.getLogger(PersistentSubscription.class);
+
+    @VisibleForTesting
+    public Boolean getReplicatedControlled() {
+        return replicatedControlled;
+    }
 }

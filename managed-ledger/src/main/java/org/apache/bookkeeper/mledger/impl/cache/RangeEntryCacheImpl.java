@@ -665,7 +665,7 @@ public class RangeEntryCacheImpl implements EntryCache {
 
             if (cause instanceof BKException
                     && ((BKException) cause).getCode() == BKException.Code.TooManyRequestsException) {
-                return CompletableFuture.<List<EntryImpl>>failedFuture(cause);
+                return CompletableFuture.<List<Entry>>failedFuture(cause);
             }
             pendingReadsManager.invalidateLedger(lh.getId());
             if (!allowRetry) {

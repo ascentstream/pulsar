@@ -148,8 +148,6 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest  {
         Awaitility.await().untilAsserted(() -> assertNull(pulsar.getResourceGroupServiceManager()
                 .getNamespaceResourceGroup(NamespaceName.get(testNameSpace))));
         admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three");
-
-        admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three");
     }
 
     private void prepareData() throws PulsarAdminException {

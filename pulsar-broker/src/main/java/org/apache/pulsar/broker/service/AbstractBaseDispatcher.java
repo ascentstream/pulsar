@@ -136,8 +136,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
             for (Entry entry : entries) {
                 if (entry != null) {
                     try {
-                        int totalMsgs = Commands.getNumberOfMessagesInBatch(entry.getDataBuffer(),
-                                subscription.toString(), -1);
+                        int totalMsgs = getNumberOfMessagesInBatch(entry);
                         if (totalMsgs > 0) {
                             msgDrop.recordEvent(totalMsgs);
                         }

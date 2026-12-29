@@ -212,10 +212,12 @@ public class ResourceGroupService implements AutoCloseable{
      * series of a deleted group would be exported with their last value for the lifetime of the JVM.
      */
     private static void removeMetricSeries(String rgName) {
-        for (SimpleCollector<?> counter : new SimpleCollector<?>[] {rgCalculatedQuotaBytes,
-                rgCalculatedQuotaMessages, rgLocalUsageBytes, rgLocalUsageMessages, rgUpdates, rgTenantRegisters,
-                rgTenantUnRegisters, rgNamespaceRegisters, rgNamespaceUnRegisters}) {
-            ResourceGroup.removeSeriesOfResourceGroup(counter, rgName);
+        // This branch also has the quota gauges and the counters of the topic registrations.
+        for (SimpleCollector<?> metric : new SimpleCollector<?>[] {rgCalculatedQuotaBytes,
+                rgCalculatedQuotaBytesGauge, rgCalculatedQuotaMessages, rgCalculatedQuotaMessagesGauge,
+                rgLocalUsageBytes, rgLocalUsageMessages, rgUpdates, rgTenantRegisters, rgTenantUnRegisters,
+                rgNamespaceRegisters, rgNamespaceUnRegisters, rgTopicRegisters, rgTopicUnRegisters}) {
+            ResourceGroup.removeSeriesOfResourceGroup(metric, rgName);
         }
         ResourceGroup.removeLocalUsageReportMetrics(rgName);
     }
@@ -846,7 +848,8 @@ public class ResourceGroupService implements AutoCloseable{
     // legitimately skip up to MaxUsageReportSuppressRounds reports, when its usage barely changes.
     private long getRemoteBrokerUsageExpiryMillis() {
         return TimeUnit.SECONDS.toMillis(getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds))
-                * (MaxUsageReportSuppressRounds + 1 + RemoteBrokerUsageExpiryExtraRounds);
+                * (pulsar.getConfiguration().getResourceUsageMaxUsageReportSuppressRounds() + 1
+                + RemoteBrokerUsageExpiryExtraRounds);
     }
 
     // Periodically calculate the updated quota for all RGs in the background,

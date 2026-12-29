@@ -4116,7 +4116,9 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             }
         }
         ledger.close();
+    }
 
+    @Test
     public void testManagedLedgerWithConcurrentReadEntryTimeOut() throws Exception {
         ManagedLedgerConfig config = initManagedLedgerConfig(new ManagedLedgerConfig()).setReadEntryTimeoutSeconds(1);
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("concurrent_timeout_ledger_test", config);

@@ -237,6 +237,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     private volatile long pendingCheckpointHintLedgerId = -1;
     private volatile long pendingCheckpointHintEntryId = -1;
     private final Set<Long> allCursorLedgerIds = ConcurrentHashMap.newKeySet();
+    // True while a new cursor ledger is being created. Unlike State.SwitchingLedger, a concurrent deletion of the
+    // cursor does not change it (see reopenAfterFailedDeletion).
+    private final AtomicBoolean creatingCursorLedger = new AtomicBoolean();
 
     @VisibleForTesting
     Set<Long> getAllCursorLedgerIds() {
@@ -3808,6 +3811,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     void createNewMetadataLedger() {
+        if (!creatingCursorLedger.compareAndSet(false, true)) {
+            return;
+        }
         createNewMetadataLedger(new VoidCallback() {
             @Override
             public void operationComplete() {
@@ -3817,6 +3823,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
                     // Resume normal mark-delete operations
                     changeStateIfNotClosed(State.Open);
+                    creatingCursorLedger.set(false);
                 }
             }
 
@@ -3824,6 +3831,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             public void operationFailed(ManagedLedgerException exception) {
                 log.error("[{}][{}] Metadata ledger creation failed {}", ledger.getName(), name, exception);
                 synchronized (pendingMarkDeleteOps) {
+                    creatingCursorLedger.set(false);
                     // At this point we don't have a ledger ready
                     changeStateIfNotClosed(State.NoLedger);
                     // There are two case may cause switch ledger fails.

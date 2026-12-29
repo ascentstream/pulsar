@@ -221,6 +221,7 @@ public class DrainingHashesTracker {
                     }
                     action.accept(entry, hash);
                 });
+                return drainingHashesClearedTotal;
             } finally {
                 statsLock.readLock().unlock();
             }

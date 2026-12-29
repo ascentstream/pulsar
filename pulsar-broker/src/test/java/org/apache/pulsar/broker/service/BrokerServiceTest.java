@@ -432,6 +432,7 @@ public class BrokerServiceTest extends BrokerTestBase {
         }
     }
 
+    @Test
     public void testStaleFencedTopicCannotGateCurrentTopic() throws Exception {
         TopicName topicName = TopicName.get("persistent://prop/ns-abc/stale-fence-" + UUID.randomUUID());
         try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName.toString()).create()) {
@@ -449,7 +450,7 @@ public class BrokerServiceTest extends BrokerTestBase {
         }
     }
 
-    @Test
+    private void assertTimeoutReason(TopicLoadingContext context, TopicLoadingStage stage,
                                      TopicLoadFailureReason expected) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         context.trace(stage, future);

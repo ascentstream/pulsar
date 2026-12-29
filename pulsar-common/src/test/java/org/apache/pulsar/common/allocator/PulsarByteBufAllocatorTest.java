@@ -159,9 +159,9 @@ public class PulsarByteBufAllocatorTest {
 
     @Test
     public void requestPoolCountsLiveAllocationsIncludingRetainedViewsAndHugeBuffers() {
-        var pool = PulsarByteBufAllocator.createRequestPool();
-        var backend = pool.backend();
-        var metric = backend.metric();
+        PulsarByteBufAllocator.RequestPool pool = PulsarByteBufAllocator.createRequestPool();
+        PooledByteBufAllocator backend = pool.backend();
+        PooledByteBufAllocatorMetric metric = backend.metric();
         assertThat(metric.smallCacheSize()).isEqualTo(PooledByteBufAllocator.defaultSmallCacheSize() / 2);
         assertThat(metric.normalCacheSize()).isEqualTo(PooledByteBufAllocator.defaultNormalCacheSize() / 2);
         assertThat(metric.chunkSize()).isEqualTo(PooledByteBufAllocator.DEFAULT.metric().chunkSize());

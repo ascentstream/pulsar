@@ -148,10 +148,11 @@ public class PulsarByteBufAllocator {
                 AllocatorType type = resolveAllocatorType(resolver, name);
                 ByteBufAllocator nettyAllocator = createNettyAllocator(type, name);
                 boolean exitOnOutOfMemory = "true".equalsIgnoreCase(resolver.apply(PULSAR_ALLOCATOR_EXIT_ON_OOM));
+                String outOfMemoryPolicyName = resolver.apply(PULSAR_ALLOCATOR_OUT_OF_MEMORY_POLICY);
                 return new RegisteredAllocator(
                         createByteBufAllocator(name, type, nettyAllocator, exitOnOutOfMemory,
-                                OutOfMemoryPolicy.valueOf(Objects.requireNonNullElse(
-                                        resolver.apply(PULSAR_ALLOCATOR_OUT_OF_MEMORY_POLICY), "FallbackToHeap"))),
+                                OutOfMemoryPolicy.valueOf(
+                                        outOfMemoryPolicyName != null ? outOfMemoryPolicyName : "FallbackToHeap")),
                         ((ByteBufAllocatorMetricProvider) nettyAllocator).metric(), exitOnOutOfMemory);
             });
         }
@@ -287,10 +288,6 @@ public class PulsarByteBufAllocator {
                 pool.metric().chunkSize(), pool.metric().smallCacheSize(), pool.metric().normalCacheSize());
         return new RequestPool(allocator, pool);
     }
-
-    private static ByteBufAllocator createByteBufAllocator(String id, AllocatorType allocatorType,
-                                                           ByteBufAllocator nettyAllocator, boolean isExitOnOutOfMemory,
-                                                           OutOfMemoryPolicy outOfMemoryPolicy) {
 
     private static ByteBufAllocator createByteBufAllocator(String id, AllocatorType allocatorType,
                                                            ByteBufAllocator nettyAllocator, boolean isExitOnOutOfMemory,

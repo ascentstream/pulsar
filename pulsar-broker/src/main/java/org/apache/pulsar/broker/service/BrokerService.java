@@ -2352,6 +2352,7 @@ public class BrokerService implements Closeable {
                                             PublishTraceRule atLoad = brokerTraceRule;
                                             if (atLoad != null) {
                                                 persistentTopic.applyBrokerTraceOnce(atLoad);
+                                            }
                                             log.info("Created topic {} - dedup is {} (latency: {})", topic,
                                                     persistentTopic.isDeduplicationEnabled() ? "enabled" : "disabled",
                                                     latency.description());
@@ -3999,13 +4000,26 @@ public class BrokerService implements Closeable {
                     dispatcher.updateRateLimiter();
                 }
             });
-            // replicators
-            DispatchRateImpl replicatorRate = abstractTopic.getReplicatorDispatchRate();
+            // replicators: the dispatch rate is resolved per remote cluster (per shadow topic for shadows)
+            Map<String, DispatchRateImpl> replicatorRates = new HashMap<>();
+            topic.getReplicators().forEach((cluster, replicator) ->
+                    replicatorRates.put(cluster, abstractTopic.getReplicatorDispatchRate(cluster)));
+            Map<String, DispatchRateImpl> shadowReplicatorRates = new HashMap<>();
+            topic.getShadowReplicators().forEach((name, replicator) ->
+                    shadowReplicatorRates.put(name, abstractTopic.getReplicatorDispatchRate(name)));
             abstractTopic.updateBrokerReplicatorDispatchRate();
-            if (!Objects.equals(replicatorRate, abstractTopic.getReplicatorDispatchRate())) {
-                topic.getReplicators().forEach((name, replicator) -> replicator.updateRateLimiter());
-                topic.getShadowReplicators().forEach((name, replicator) -> replicator.updateRateLimiter());
-            }
+            topic.getReplicators().forEach((cluster, replicator) -> {
+                if (!Objects.equals(replicatorRates.get(cluster),
+                        abstractTopic.getReplicatorDispatchRate(cluster))) {
+                    replicator.updateRateLimiter();
+                }
+            });
+            topic.getShadowReplicators().forEach((name, replicator) -> {
+                if (!Objects.equals(shadowReplicatorRates.get(name),
+                        abstractTopic.getReplicatorDispatchRate(name))) {
+                    replicator.updateRateLimiter();
+                }
+            });
         }));
     }
 

@@ -447,9 +447,9 @@ public class ClientCnx extends PulsarHandler {
         }
 
         ctx.close();
-        if (cause instanceof OutOfMemoryError oomException) {
+        if (cause instanceof OutOfMemoryError) {
             // Netty throws this error past the allocator, for example when a buffer fails to grow
-            PulsarByteBufAllocator.notifyOutOfMemory(oomException);
+            PulsarByteBufAllocator.notifyOutOfMemory((OutOfMemoryError) cause);
         }
     }
 

@@ -86,7 +86,8 @@ public class PersistentDispatcherMultipleConsumersStuckReadTest extends MockedBo
     private final List<Delivery> deliveries = Collections.synchronizedList(new ArrayList<>());
     private final AtomicLong msgCounter = new AtomicLong();
 
-    private static ManagedLedgerConfig initManagedLedgerConfig(ManagedLedgerConfig config) {
+    // Named differently from the instance method of MockedBookKeeperTestCase: a static method cannot hide it
+    private static ManagedLedgerConfig stuckReadLedgerConfig(ManagedLedgerConfig config) {
         // Inline checkForNewEntries for determinism.
         config.setNewEntriesCheckDelayInMillis(0);
         config.setMaxEntriesPerLedger(1_000_000);
@@ -111,7 +112,7 @@ public class PersistentDispatcherMultipleConsumersStuckReadTest extends MockedBo
                 .managedLedgerClients(bkc, factory)
                 .build();
 
-        ledger = (ManagedLedgerImpl) factory.open(ledgerName, initManagedLedgerConfig(new ManagedLedgerConfig()));
+        ledger = (ManagedLedgerImpl) factory.open(ledgerName, stuckReadLedgerConfig(new ManagedLedgerConfig()));
         topic = new PersistentTopic(TOPIC, ledger, pulsarTestContext.getBrokerService());
         // Open the cursor after topic construction so the topic does not auto-create a second
         // subscription sharing this cursor.

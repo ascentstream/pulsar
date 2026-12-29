@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.resourcegroup;
 import io.prometheus.client.CollectorRegistry;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.BytesAndMessagesCount;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.PerMonitoringClassFields;
@@ -49,12 +50,14 @@ public class ResourceGroupRemoteBrokerExpiryTest extends MockedPulsarServiceBase
     private static final int PUBLISH_INTERVAL_SECS = 3600;
     private static final long PUBLISH_INTERVAL_MILLIS = TimeUnit.SECONDS.toMillis(PUBLISH_INTERVAL_SECS);
     // A running broker that suppresses its reports because its usage barely changes is silent for up to
-    // MaxUsageReportSuppressRounds + 1 publish rounds.
+    // ResourceUsageMaxUsageReportSuppressRounds + 1 publish rounds.
+    private static final int MAX_USAGE_REPORT_SUPPRESS_ROUNDS =
+            new ServiceConfiguration().getResourceUsageMaxUsageReportSuppressRounds();
     private static final long QUIET_AGE_MILLIS =
-            (ResourceGroupService.MaxUsageReportSuppressRounds + 1) * PUBLISH_INTERVAL_MILLIS;
+            (MAX_USAGE_REPORT_SUPPRESS_ROUNDS + 1) * PUBLISH_INTERVAL_MILLIS;
     // A broker that stopped reporting long ago.
     private static final long STALE_AGE_MILLIS =
-            (ResourceGroupService.MaxUsageReportSuppressRounds + 100) * PUBLISH_INTERVAL_MILLIS;
+            (MAX_USAGE_REPORT_SUPPRESS_ROUNDS + 100) * PUBLISH_INTERVAL_MILLIS;
     private static final String BYTES_METRIC = "pulsar_resource_group_remote_usage_bytes_used_total";
     private static final String MESSAGES_METRIC = "pulsar_resource_group_remote_usage_messages_used_total";
 
@@ -131,20 +134,22 @@ public class ResourceGroupRemoteBrokerExpiryTest extends MockedPulsarServiceBase
         rg.rgResourceUsageListener(quietBroker, buildUsage(3333, 33));
 
         // Sanity: the per-broker entry and both Prometheus series exist, and the usage is counted globally.
-        PerMonitoringClassFields publishFields = rg.getMonitoredEntity(ResourceGroupMonitoringClass.Publish);
-        Assert.assertTrue(publishFields.usageFromOtherBrokers.containsKey(staleBroker),
+        PerMonitoringClassFields publishFields =
+                rg.getPerMonitoringClassFields(ResourceGroupMonitoringClass.Publish, null);
+        Assert.assertTrue(publishFields.usageFromOtherBrokers.asMap().containsKey(staleBroker),
                 "the reporting broker must have an entry in usageFromOtherBrokers");
         Assert.assertEquals(sampleValue(BYTES_METRIC, staleBroker), Double.valueOf(1111.0),
                 "the bytes series of the reporting broker must carry the reported value");
-        Assert.assertEquals(rg.getGlobalUsageStats(ResourceGroupMonitoringClass.Publish).bytes, 1111L + 3333L,
+        Assert.assertEquals(rg.getGlobalUsageStats(ResourceGroupMonitoringClass.Publish).get(null).bytes,
+                1111L + 3333L,
                 "the reporting brokers' usage must count in the global usage stats");
 
         // One remote broker stopped reporting long ago; the other one is silent only for as long as a running broker
         // that suppresses its reports can be.
         final long now = System.currentTimeMillis();
-        publishFields.usageFromOtherBrokers.get(staleBroker).lastResourceUsageReadTimeMSecsSinceEpoch =
+        publishFields.usageFromOtherBrokers.asMap().get(staleBroker).lastResourceUsageReadTimeMSecsSinceEpoch =
                 now - STALE_AGE_MILLIS;
-        publishFields.usageFromOtherBrokers.get(quietBroker).lastResourceUsageReadTimeMSecsSinceEpoch =
+        publishFields.usageFromOtherBrokers.asMap().get(quietBroker).lastResourceUsageReadTimeMSecsSinceEpoch =
                 now - QUIET_AGE_MILLIS;
         rg.rgResourceUsageListener(activeBroker, buildUsage(2222, 22));
 
@@ -152,12 +157,12 @@ public class ResourceGroupRemoteBrokerExpiryTest extends MockedPulsarServiceBase
         rgs.calculateQuotaForAllResourceGroups();
 
         // Expected: the entry of the broker that stopped reporting is dropped ...
-        Assert.assertFalse(publishFields.usageFromOtherBrokers.containsKey(staleBroker),
+        Assert.assertFalse(publishFields.usageFromOtherBrokers.asMap().containsKey(staleBroker),
                 "the usage entry of the broker that stopped reporting must be expired");
         // ... while the entries of the brokers that are still running are kept.
-        Assert.assertTrue(publishFields.usageFromOtherBrokers.containsKey(activeBroker),
+        Assert.assertTrue(publishFields.usageFromOtherBrokers.asMap().containsKey(activeBroker),
                 "the entry of the still-reporting broker must be kept");
-        Assert.assertTrue(publishFields.usageFromOtherBrokers.containsKey(quietBroker),
+        Assert.assertTrue(publishFields.usageFromOtherBrokers.asMap().containsKey(quietBroker),
                 "the entry of a broker that only suppressed its reports must be kept");
 
         // Expected: the stopped broker's label series are removed from the counters (a removed series reads as absent).
@@ -171,7 +176,7 @@ public class ResourceGroupRemoteBrokerExpiryTest extends MockedPulsarServiceBase
                 "the series of a broker that only suppressed its reports must remain");
 
         // Expected: the expired broker's frozen usage no longer counts in the global usage stats.
-        BytesAndMessagesCount globalAfter = rg.getGlobalUsageStats(ResourceGroupMonitoringClass.Publish);
+        BytesAndMessagesCount globalAfter = rg.getGlobalUsageStats(ResourceGroupMonitoringClass.Publish).get(null);
         Assert.assertEquals(globalAfter.bytes, 2222L + 3333L,
                 "the global usage stats must not include the expired broker's frozen usage");
         Assert.assertEquals(globalAfter.messages, 22L + 33L,
@@ -196,13 +201,14 @@ public class ResourceGroupRemoteBrokerExpiryTest extends MockedPulsarServiceBase
         usage.setOwner(localRgName);
         usage.setPublish().setBytesPerPeriod(1234).setMessagesPerPeriod(12);
         rg.rgResourceUsageListener(remoteBroker, usage);
-        PerMonitoringClassFields publishFields = rg.getMonitoredEntity(ResourceGroupMonitoringClass.Publish);
+        PerMonitoringClassFields publishFields =
+                rg.getPerMonitoringClassFields(ResourceGroupMonitoringClass.Publish, null);
 
         pulsar.getConfiguration().setResourceUsageTransportPublishIntervalInSecs(0);
         try {
             Thread.sleep(5);
             rgs.calculateQuotaForAllResourceGroups();
-            Assert.assertTrue(publishFields.usageFromOtherBrokers.containsKey(remoteBroker),
+            Assert.assertTrue(publishFields.usageFromOtherBrokers.asMap().containsKey(remoteBroker),
                     "remote broker usage must survive a non-positive publish interval");
         } finally {
             pulsar.getConfiguration().setResourceUsageTransportPublishIntervalInSecs(PUBLISH_INTERVAL_SECS);
@@ -218,7 +224,7 @@ public class ResourceGroupRemoteBrokerExpiryTest extends MockedPulsarServiceBase
 
     private Double sampleValue(String metricName, String remoteBroker) {
         return CollectorRegistry.defaultRegistry.getSampleValue(metricName,
-                new String[] {"ResourceGroup", "MonitoringClass", "RemoteBroker"},
-                new String[] {rgName, "Publish", remoteBroker});
+                new String[] {"ResourceGroup", "MonitoringClass", "RemoteBroker", "RemoteBrokerName"},
+                new String[] {rgName, "Publish", remoteBroker, ""});
     }
 }

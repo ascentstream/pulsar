@@ -282,6 +282,9 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
 
         assertEquals(tracker2.getNumberOfDelayedMessages(), 55);
         tracker2.close();
+    }
+
+    @Test(dataProvider = "delayedTracker")
     public void testDoesNotLoadNextSnapshotSegmentBeforeCutoff(BucketDelayedDeliveryTracker tracker)
             throws Exception {
         for (int i = 1; i <= 6; i++) {

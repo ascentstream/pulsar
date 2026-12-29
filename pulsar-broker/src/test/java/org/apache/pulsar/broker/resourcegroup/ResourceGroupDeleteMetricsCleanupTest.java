@@ -40,8 +40,9 @@ import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.ResourceGroupResources;
 import org.apache.pulsar.broker.resources.TenantResources;
-import org.apache.pulsar.broker.service.resource.usage.NetworkUsage;
+import org.apache.pulsar.broker.service.resource.usage.ResourceUsage;
 import org.apache.pulsar.common.naming.NamespaceName;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.testng.Assert;
 import org.testng.annotations.Test;
@@ -65,7 +66,16 @@ public class ResourceGroupDeleteMetricsCleanupTest {
             "pulsar_resource_group_tenant_unregisters",
             "pulsar_resource_group_namespace_registers",
             "pulsar_resource_group_namespace_unregisters",
+            "pulsar_resource_group_topic_registers",
+            "pulsar_resource_group_topic_unregisters",
             "pulsar_resource_group_local_usage_reported");
+
+    // The per-group gauges of this branch: the values of the quotas and of the usage reported by remote brokers.
+    private static final Set<String> EXPECTED_GAUGES = Set.of(
+            "pulsar_resource_group_calculated_bytes_quota_gauge",
+            "pulsar_resource_group_calculated_messages_quota_gauge",
+            "pulsar_resource_group_remote_usage_bytes_used_gauge",
+            "pulsar_resource_group_remote_usage_messages_used_gauge");
 
     @Test
     public void testResourceGroupDeleteRemovesCounterSeries() throws Exception {
@@ -78,27 +88,37 @@ public class ResourceGroupDeleteMetricsCleanupTest {
 
             rgs.resourceGroupCreate(rgName, rgConfig);
             rgs.resourceGroupUpdate(rgName, rgConfig);
+            final TopicName topic = TopicName.get("persistent", tenant, namespace.getLocalName(), "topic");
             rgs.registerTenant(rgName, tenant);
             rgs.registerNameSpace(rgName, namespace);
+            rgs.registerTopic(rgName, topic);
 
             final BytesAndMessagesCount usage = new BytesAndMessagesCount();
             usage.bytes = 100;
             usage.messages = 1;
-            rgs.incrementUsage(tenant, namespace.getLocalName(), ResourceGroupMonitoringClass.Publish, usage);
+            rgs.incrementUsage(tenant, namespace.getLocalName(), topic.toString(),
+                    ResourceGroupMonitoringClass.Publish, usage, null);
             rgs.calculateQuotaForAllResourceGroups();
+            // A usage report of a remote broker, as the transport manager delivers it
+            final ResourceUsage report = new ResourceUsage();
+            report.setPublish();
             rgs.getNamespaceResourceGroup(namespace)
-                    .setUsageInMonitoredEntity(ResourceGroupMonitoringClass.Publish, new NetworkUsage());
+                    .rgResourceUsageListener("pulsar://remote-broker.test:8080", report);
 
+            rgs.unRegisterTopic(topic);
             rgs.unRegisterNameSpace(rgName, namespace);
             rgs.unRegisterTenant(rgName, tenant);
 
-            // Sanity check: while the group exists, every per-group counter has a series for it.
-            Assert.assertEquals(exportedSeriesForGroup(rgName), EXPECTED_COUNTERS);
+            // Sanity check: while the group exists, every per-group counter and gauge has a series for it.
+            Assert.assertEquals(exportedSeriesForGroup(rgName, Collector.Type.COUNTER), EXPECTED_COUNTERS);
+            Assert.assertEquals(exportedSeriesForGroup(rgName, Collector.Type.GAUGE), EXPECTED_GAUGES);
 
             rgs.resourceGroupDelete(rgName);
 
             // After the group is deleted, no series with its ResourceGroup label remains.
-            final Set<String> remaining = exportedSeriesForGroup(rgName);
+            final Set<String> remaining = new TreeSet<>();
+            remaining.addAll(exportedSeriesForGroup(rgName, Collector.Type.COUNTER));
+            remaining.addAll(exportedSeriesForGroup(rgName, Collector.Type.GAUGE));
             Assert.assertTrue(remaining.isEmpty(),
                     "Series of the deleted resource group " + rgName + " are still exported: " + remaining);
         } finally {
@@ -107,14 +127,14 @@ public class ResourceGroupDeleteMetricsCleanupTest {
     }
 
     /**
-     * Returns the names of all {@code pulsar_resource_group_*} counter families that currently export a data
-     * point with the given ResourceGroup label value.
+     * Returns the names of all {@code pulsar_resource_group_*} metric families of the given type that currently
+     * export a data point with the given ResourceGroup label value.
      */
-    private static Set<String> exportedSeriesForGroup(String rgName) {
+    private static Set<String> exportedSeriesForGroup(String rgName, Collector.Type type) {
         final Set<String> series = new TreeSet<>();
         for (Collector.MetricFamilySamples family
                 : Collections.list(CollectorRegistry.defaultRegistry.metricFamilySamples())) {
-            if (family.type != Collector.Type.COUNTER || !family.name.startsWith("pulsar_resource_group_")) {
+            if (family.type != type || !family.name.startsWith("pulsar_resource_group_")) {
                 continue;
             }
             for (Collector.MetricFamilySamples.Sample sample : family.samples) {

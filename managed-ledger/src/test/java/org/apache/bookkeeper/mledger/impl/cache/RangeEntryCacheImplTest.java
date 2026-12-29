@@ -208,9 +208,9 @@ public class RangeEntryCacheImplTest {
             rangeEntryCache.clearSharedPublishEntries();
             rangeEntryCache.clearSharedPublishEntries();
             assertThat(cache.getSize()).isEqualTo(2);
-            assertThat(cache.exists(7, 0)).isFalse();
-            assertThat(cache.exists(7, 1)).isTrue();
-            assertThat(cache.exists(7, 2)).isTrue();
+            assertThat(cache.exists(PositionFactory.create(7, 0))).isFalse();
+            assertThat(cache.exists(PositionFactory.create(7, 1))).isTrue();
+            assertThat(cache.exists(PositionFactory.create(7, 2))).isTrue();
             assertThat(retained.getDataBuffer().readByte()).isZero();
             verify(mockEntryCacheManager).entriesRemoved(1L, 1);
         } finally {
@@ -240,7 +240,7 @@ public class RangeEntryCacheImplTest {
 
     @Test
     public void shouldUseUpdatedCopyModeWhenStorageReadCompletes() {
-        when(mockManagedLedger.getExecutor()).thenReturn(mock(ThreadBoundExecutor.class));
+        when(mockManagedLedger.getExecutor()).thenReturn(mock(ExecutorService.class));
         when(mockManagedLedger.getOptionalLedgerInfo(1L)).thenReturn(Optional.empty());
         ByteBuf source = Unpooled.directBuffer(128).writeInt(42);
         LedgerEntries ledgerEntries = LedgerEntriesImpl.create(new ArrayList<>(List.of(

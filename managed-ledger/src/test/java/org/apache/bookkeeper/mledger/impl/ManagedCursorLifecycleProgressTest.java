@@ -54,7 +54,7 @@ public class ManagedCursorLifecycleProgressTest extends MockedBookKeeperTestCase
         for (int index = 0; index < 4; index++) {
             positions.add(ledger.addEntry(new byte[]{(byte) index}));
         }
-        ManagedCursorContainer activeCursors = ledger.getActiveCursors();
+        ActiveManagedCursorContainer activeCursors = ledger.getActiveCursors();
         CountDownLatch ready = new CountDownLatch(5);
         CountDownLatch start = new CountDownLatch(1);
         ExecutorService callers = Executors.newFixedThreadPool(5,
@@ -93,7 +93,7 @@ public class ManagedCursorLifecycleProgressTest extends MockedBookKeeperTestCase
             futures.add(callers.submit(startTogether(ready, start, () -> {
                 for (int round = 0; round < ROUNDS * 2; round++) {
                     activeCursors.isEmpty();
-                    activeCursors.getSlowestReaderPosition();
+                    activeCursors.getSlowestCursorPosition();
                     assertThat(activeCursors.toString()).startsWith("[").endsWith("]");
                     for (ManagedCursor cursor : activeCursors) {
                         assertThat(cursor).isNotNull();
@@ -133,7 +133,7 @@ public class ManagedCursorLifecycleProgressTest extends MockedBookKeeperTestCase
             assertThat(cursor.isActive()).isTrue();
             assertThat(ledger.isCursorActive(cursor)).isTrue();
         }
-        assertThat(activeCursors.getSlowestReaderPosition()).isEqualTo(positions.get(1));
+        assertThat(activeCursors.getSlowestCursorPosition()).isEqualTo(positions.get(1));
         assertThat(activeCursors).containsExactlyInAnyOrder(cursors.get(0), cursors.get(1));
         ledger.close();
     }

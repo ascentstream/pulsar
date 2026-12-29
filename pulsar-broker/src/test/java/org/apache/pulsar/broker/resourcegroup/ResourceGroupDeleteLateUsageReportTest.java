@@ -172,8 +172,8 @@ public class ResourceGroupDeleteLateUsageReportTest extends MockedPulsarServiceB
         org.apache.pulsar.broker.resourcegroup.ResourceGroup rg = rgs.getNamespaceResourceGroup(ns);
         Assert.assertNotNull(rg, "the live resource group must be retrievable via the namespace");
         final ResourceUsageConsumer deliveringConsumer = rg.ruConsumer;
-        final ReentrantLock entityLock = (ReentrantLock)
-                rg.getMonitoredEntity(ResourceGroupMonitoringClass.Publish).usageFromOtherBrokersLock;
+        final ReentrantLock entityLock = (ReentrantLock) rg
+                .getPerMonitoringClassFields(ResourceGroupMonitoringClass.Publish, null).usageFromOtherBrokersLock;
 
         rgs.unRegisterNameSpace(rgName, ns);
         ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -235,7 +235,7 @@ public class ResourceGroupDeleteLateUsageReportTest extends MockedPulsarServiceB
 
     private Double sampleValue(String metricName, String remoteBroker) {
         return CollectorRegistry.defaultRegistry.getSampleValue(metricName,
-                new String[] {"ResourceGroup", "MonitoringClass", "RemoteBroker"},
-                new String[] {rgName, "Publish", remoteBroker});
+                new String[] {"ResourceGroup", "MonitoringClass", "RemoteBroker", "RemoteBrokerName"},
+                new String[] {rgName, "Publish", remoteBroker, ""});
     }
 }
