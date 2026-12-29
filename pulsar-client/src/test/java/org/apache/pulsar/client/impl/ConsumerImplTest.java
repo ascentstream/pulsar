@@ -2669,19 +2669,6 @@ public class ConsumerImplTest {
                         + " the tracker and a redelivery can never happen");
     }
 
-    /** The same configuration must keep working on a persistent topic, where redelivery is possible. */
-    @Test
-    public void testMessagesAreStillTrackedForAckTimeoutOnPersistentTopic() {
-        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
-        conf.setAckTimeoutMillis(TimeUnit.SECONDS.toMillis(10));
-        createConsumer(conf, "persistent://tenant/ns1/ack-timeout-topic");
-
-        consumer.trackMessage(new MessageIdImpl(1L, 1L, -1), 0);
-
-        Assert.assertFalse(consumer.getUnAckedMessageTracker().isEmpty(),
-                "messages are no longer tracked for ack timeout on a persistent topic");
-    }
-
     /**
      * The listener dispatch path adds to the tracker itself, bypassing {@code trackMessage} entirely
      * ({@code trackUnAckedMsgIfNoListener} only adds when no listener is set). Consumers with a

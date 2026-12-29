@@ -337,7 +337,9 @@ public class TemporaryReadHandleTest extends MockedBookKeeperTestCase {
                 recovered.completeExceptionally(exception);
             }
         });
-        boolean failure = outcome.endsWith("failure");
+        // When the last entry of the cursor ledger can be parsed neither as a checkpoint nor as a legacy position,
+        // this branch rewinds to the metadata-store snapshot instead of failing the recovery.
+        boolean failure = outcome.endsWith("failure") && !outcome.equals("parse-failure");
         if (failure) {
             var assertion = assertThatThrownBy(() -> recovered.get(5, TimeUnit.SECONDS))
                     .hasCauseInstanceOf(ManagedLedgerException.class);
