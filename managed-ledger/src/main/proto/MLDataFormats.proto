@@ -149,6 +149,10 @@ message ManagedCursorInfo {
 
     // If the cursor was idle (e.g. its subscription had no consumers), the time since then (Unix time, milliseconds)
     optional int64 idleSince = 11;
+
+    // Unique ID for a logical cursor metadata write, preserved across retries. Field 10, which upstream uses for
+    // it, is lastCmEntryId on this branch.
+    optional string publication = 12;
 }
 
 message CursorLogEntry {

@@ -62,6 +62,7 @@ public class CompactedTopicImpl implements CompactedTopic {
 
     private volatile Position compactionHorizon = null;
     private volatile CompletableFuture<CompactedTopicContext> compactedTopicContext = null;
+    private boolean closed = false;
 
     public CompactedTopicImpl(BookKeeper bk) {
         this.bk = bk;
@@ -76,20 +77,19 @@ public class CompactedTopicImpl implements CompactedTopic {
 
             compactionHorizon = p;
 
-            // The compacted ledger may no longer exist: for example, a cursor recovery rolled the cursor
-            // properties back to a metadata-store snapshot that still referenced a ledger a newer
-            // compaction has already deleted. Reads at or before the compaction horizon would then fail
-            // on the failed open instead of reading the original topic data. Unregister the stale
-            // reference so that readCompacted falls back to the original data.
+            closeLedgerHandle(previousContext);
+            if (closed) {
+                // The topic was closed before this ledger was opened, so nothing else closes the new handle.
+                closeLedgerHandle(newCompactedLedger);
+            }
+
+            // Keep the failed context and horizon if the referenced ledger is missing. The original
+            // entries may already have been trimmed, so treating this as an uncompacted topic could
+            // return an incomplete key set and let the next compaction persist that incomplete view.
             newCompactedLedger.whenComplete((context, exception) -> {
                 if (exception != null && isNoSuchLedgerExists(exception)) {
-                    synchronized (CompactedTopicImpl.this) {
-                        if (compactedTopicContext == newCompactedLedger) {
-                            log.warn("Compacted ledger {} no longer exists at horizon {}, falling back to reading"
-                                    + " uncompacted data until the next compaction", compactedLedgerId, p);
-                            reset();
-                        }
-                    }
+                    log.warn("Compacted ledger {} no longer exists at horizon {}; compacted reads will fail"
+                            + " because the original data may have been removed", compactedLedgerId, p);
                 }
             });
 
@@ -209,6 +209,23 @@ public class CompactedTopicImpl implements CompactedTopic {
                                          ledger, createCache(ledger, DEFAULT_MAX_CACHE_SIZE)));
     }
 
+    /**
+     * Close the handle of a compacted ledger, once it is open. An open handle listens for changes of the ledger
+     * metadata until it is closed. Closing it only removes that listener, so reads that still use the handle are not
+     * affected.
+     */
+    private static void closeLedgerHandle(@Nullable CompletableFuture<CompactedTopicContext> contextFuture) {
+        if (contextFuture == null) {
+            return;
+        }
+        contextFuture.thenAccept(context -> context.ledger.asyncClose((rc, ledger, ctx) -> {
+            if (rc != BKException.Code.OK) {
+                log.warn("Error closing the handle of compacted topic ledger {}", context.ledger.getId(),
+                        BKException.create(rc));
+            }
+        }, null));
+    }
+
     private static boolean isNoSuchLedgerExists(Throwable exception) {
         Throwable cause = FutureUtil.unwrapCompletionException(exception);
         return cause instanceof BKException
@@ -270,9 +287,7 @@ public class CompactedTopicImpl implements CompactedTopic {
 
     @Override
     public CompletableFuture<Entry> readLastEntryOfCompactedLedger() {
-        // Capture the context once: the missing-ledger callback may clear the field between a null
-        // check and the composition below, which would dereference null a second time and throw a
-        // synchronous NullPointerException instead of failing through the returned future.
+        // Capture the context once so an explicit reset cannot race the null check and composition.
         CompletableFuture<CompactedTopicContext> context = compactedTopicContext;
         if (compactionHorizon == null || context == null) {
             return CompletableFuture.completedFuture(null);
@@ -348,9 +363,19 @@ public class CompactedTopicImpl implements CompactedTopic {
         return Optional.ofNullable(this.compactionHorizon);
     }
 
-    public void reset() {
+    public synchronized void reset() {
+        closeLedgerHandle(this.compactedTopicContext);
         this.compactionHorizon = null;
         this.compactedTopicContext = null;
+    }
+
+    /**
+     * Close the handle of the current compacted ledger, and of any compacted ledger that is opened later. The context
+     * is kept, so that reads in progress can complete.
+     */
+    synchronized void close() {
+        closed = true;
+        closeLedgerHandle(compactedTopicContext);
     }
 
     @Nullable
@@ -359,4 +384,3 @@ public class CompactedTopicImpl implements CompactedTopic {
     }
     private static final Logger log = LoggerFactory.getLogger(CompactedTopicImpl.class);
 }
-

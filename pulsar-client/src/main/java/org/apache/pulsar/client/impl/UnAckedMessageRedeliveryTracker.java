@@ -51,8 +51,7 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         this.redeliveryMessageIdPartitionMap = new HashMap<>();
         this.redeliveryTimePartitions = new ArrayDeque<>();
 
-        int blankPartitions = (int) Math.ceil((double) this.ackTimeoutMillis / this.tickDurationInMs);
-        for (int i = 0; i < blankPartitions + 1; i++) {
+        for (int i = 0; i < timePartitionCount; i++) {
             redeliveryTimePartitions.add(new HashSet<>(16, 1));
         }
 
@@ -62,6 +61,9 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
                 if (t.isCancelled()) {
                     return;
                 }
+
+                Set<MessageId> messageIds = TL_MESSAGE_IDS_SET.get();
+                messageIds.clear();
 
                 writeLock.lock();
                 try {
@@ -75,12 +77,20 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
                     }
                     headPartition.clear();
                     redeliveryTimePartitions.addLast(headPartition);
-                    triggerRedelivery(consumerBase);
+                    collectMessagesToRedeliver(consumerBase, messageIds);
                 } finally {
                     try {
                         timeout = client.timer().newTimeout(this, tickDurationInMs, TimeUnit.MILLISECONDS);
                     } finally {
                         writeLock.unlock();
+
+                        // Never call into the consumer while holding the tracker lock: receive processing
+                        // and explicit redelivery hold the consumer monitor while updating this tracker.
+                        // UnAckedMessageTracker follows the same lock ordering.
+                        if (!messageIds.isEmpty()) {
+                            consumerBase.onAckTimeoutSend(messageIds);
+                            consumerBase.redeliverUnacknowledgedMessages(messageIds);
+                        }
                     }
                 }
             }
@@ -100,33 +110,24 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         }
     }
 
-    private void triggerRedelivery(ConsumerBase<?> consumerBase) {
+    private void collectMessagesToRedeliver(ConsumerBase<?> consumerBase, Set<MessageId> messageIds) {
         if (ackTimeoutMessages.isEmpty()) {
             return;
         }
-        Set<MessageId> messageIds = TL_MESSAGE_IDS_SET.get();
-        messageIds.clear();
 
-        try {
-            long now = System.currentTimeMillis();
-            ackTimeoutMessages.forEach((messageId, timestamp) -> {
-                if (timestamp <= now) {
-                    addChunkedMessageIdsAndRemoveFromSequenceMap(messageId, messageIds, consumerBase);
-                    messageIds.add(messageId);
-                }
-            });
-            if (!messageIds.isEmpty()) {
-                log.info("[{}] {} messages will be re-delivered", consumerBase, messageIds.size());
-                Iterator<MessageId> iterator = messageIds.iterator();
-                while (iterator.hasNext()) {
-                    MessageId messageId = iterator.next();
-                    ackTimeoutMessages.remove(messageId);
-                }
+        long now = System.currentTimeMillis();
+        ackTimeoutMessages.forEach((messageId, timestamp) -> {
+            if (timestamp <= now) {
+                addChunkedMessageIdsAndRemoveFromSequenceMap(messageId, messageIds, consumerBase);
+                messageIds.add(messageId);
             }
-        } finally {
-            if (messageIds.size() > 0) {
-                consumerBase.onAckTimeoutSend(messageIds);
-                consumerBase.redeliverUnacknowledgedMessages(messageIds);
+        });
+        if (!messageIds.isEmpty()) {
+            log.info("[{}] {} messages will be re-delivered", consumerBase, messageIds.size());
+            Iterator<MessageId> iterator = messageIds.iterator();
+            while (iterator.hasNext()) {
+                MessageId messageId = iterator.next();
+                ackTimeoutMessages.remove(messageId);
             }
         }
     }
@@ -196,6 +197,19 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         } finally {
             messageIdWrapper.recycle();
             writeLock.unlock();
+        }
+    }
+
+    @Override
+    boolean contains(MessageId messageId) {
+        readLock.lock();
+        UnackMessageIdWrapper messageIdWrapper = UnackMessageIdWrapper.valueOf(messageId);
+        try {
+            return redeliveryMessageIdPartitionMap.containsKey(messageIdWrapper)
+                    || ackTimeoutMessages.containsKey(messageId);
+        } finally {
+            messageIdWrapper.recycle();
+            readLock.unlock();
         }
     }
 

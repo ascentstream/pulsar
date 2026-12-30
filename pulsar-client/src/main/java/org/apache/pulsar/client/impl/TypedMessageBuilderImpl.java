@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.pulsar.client.util.TypeCheckUtil.checkType;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.List;
@@ -48,9 +49,12 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     private final transient ProducerBase<?> producer;
     private final transient MessageMetadata msgMetadata = new MessageMetadata();
     private final transient Schema<T> schema;
+    @SuppressFBWarnings(value = "SE_TRANSIENT_FIELD_NOT_RESTORED",
+            justification = "A builder is never deserialized: it cannot work without its transient producer")
     private transient ByteBuffer content;
     private final transient TransactionImpl txn;
     private transient T value;
+    private transient byte[] encodedValue;
 
     public TypedMessageBuilderImpl(ProducerBase<?> producer, Schema<T> schema) {
         this(producer, schema, null);
@@ -65,8 +69,20 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         this.txn = txn;
     }
 
+    /** Encode before deferring a send. A schema may return the caller's mutable byte array. */
+    public void snapshotValue() {
+        beforeSend();
+        // beforeSend already stored key/value and schema ID metadata on this builder.
+        byte[] payload = new byte[content.remaining()];
+        content.duplicate().get(payload);
+        encodedValue = payload;
+        value = null;
+    }
+
     private long beforeSend() {
-        if (value == null) {
+        if (encodedValue != null) {
+            content = ByteBuffer.wrap(encodedValue);
+        } else if (value == null) {
             msgMetadata.setNullValue(true);
         } else {
             getKeyValueSchema().map(keyValueSchema -> {

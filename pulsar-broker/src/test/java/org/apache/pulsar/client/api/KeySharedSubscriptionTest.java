@@ -195,6 +195,10 @@ public class KeySharedSubscriptionTest extends ProducerConsumerBase {
                 defaultConf.getKeySharedLookAheadMsgInReplayThresholdPerSubscription());
         conf.setKeySharedLookAheadMsgInReplayThresholdPerConsumer(
                 defaultConf.getKeySharedLookAheadMsgInReplayThresholdPerConsumer());
+        // reset the default message TTL that testContinueDispatchMessagesWhenMessageTTL sets: the topics of the tests
+        // that follow would get it, and the broker's periodic message expiry check would expire the unacked messages
+        // that they wait to have redelivered
+        conf.setTtlDurationDefaultInSeconds(defaultConf.getTtlDurationDefaultInSeconds());
     }
 
     // Use a fixed seed to make the tests using random values deterministic
@@ -1170,7 +1174,11 @@ public class KeySharedSubscriptionTest extends ProducerConsumerBase {
         Thread.sleep((defaultTTLSec - 1) * 1000);
         topicRef.get().checkMessageExpiry();
 
-        // The mark delete position is move forward, so the consumers should receive new messages now.
+        PersistentSubscription sub = (PersistentSubscription) topicRef.get().getSubscription(subName);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(sub.getCursor().getNumberOfEntriesInBacklog(true)).isZero());
+        // Expiry advances the cursor, but the old owner must release its in-flight deliveries.
+        consumer1.close();
         for (int i = 0; i < totalMessages; i++) {
             producer.newMessage()
                     .key(String.valueOf(i % numberOfKeys))
@@ -1184,7 +1192,7 @@ public class KeySharedSubscriptionTest extends ProducerConsumerBase {
             receivedMessagesCountByConsumer.computeIfAbsent(consumer.getConsumerName(), id -> new AtomicInteger(0))
                     .incrementAndGet();
             return true;
-        }, Duration.ofSeconds(2), consumer1, consumer2, consumer3);
+        }, Duration.ofSeconds(2), consumer2, consumer3);
 
         assertThat(receivedMessagesCountByConsumer.values().stream().mapToInt(AtomicInteger::intValue)
                 .sum()).isGreaterThanOrEqualTo(totalMessages);

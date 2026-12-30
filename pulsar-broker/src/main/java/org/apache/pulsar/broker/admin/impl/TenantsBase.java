@@ -42,6 +42,8 @@ import javax.ws.rs.container.Suspended;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.Response.Status;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pulsar.broker.admin.AdminResource;
+import org.apache.pulsar.broker.resources.TenantResources.TenantHasActiveNamespacesException;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -50,6 +52,7 @@ import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TenantOperation;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -71,7 +74,9 @@ public class TenantsBase extends PulsarWebResource {
                     deepCopy.sort(null);
                     asyncResponse.resume(deepCopy);
                 }).exceptionally(ex -> {
-                    log.error("[{}] Failed to get tenants list", clientAppId, ex);
+                    if (AdminResource.isNot307And4xxException(ex)) {
+                        log.error("[{}] Failed to get tenants list", clientAppId, ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -95,7 +100,9 @@ public class TenantsBase extends PulsarWebResource {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error("[{}] Failed to get tenant admin {}", clientAppId, ex);
+                    if (AdminResource.isNot307And4xxException(ex)) {
+                        log.error("[{}] Failed to get tenant admin {}", clientAppId, ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -149,8 +156,16 @@ public class TenantsBase extends PulsarWebResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error("[{}] Failed to create tenant {}", clientAppId, tenant, ex);
-                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (cause instanceof MetadataStoreException.AlreadyExistsException) {
+                        // Another request created the tenant after the existence check of this request
+                        asyncResponse.resume(new RestException(Status.CONFLICT, "Tenant already exist"));
+                    } else {
+                        if (AdminResource.isNot307And4xxException(ex)) {
+                            log.error("[{}] Failed to create tenant {}", clientAppId, tenant, ex);
+                        }
+                        resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    }
                     return null;
                 });
     }
@@ -216,7 +231,16 @@ public class TenantsBase extends PulsarWebResource {
                 })
                 .exceptionally(ex -> {
                     Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                    log.error("[{}] Failed to delete tenant {}", clientAppId, tenant, cause);
+                    if (cause instanceof TenantHasActiveNamespacesException) {
+                        // Expected client error mapped to 409: the stack trace adds no diagnostic value.
+                        log.warn("[{}] Failed to delete tenant {}: {}", clientAppId, tenant, cause.getMessage());
+                    } else {
+                        // Anything else is unexpected, including an IllegalStateException raised by the metadata
+                        // store when it rejects a write during a migration, even if the tenant has no namespaces.
+                        if (AdminResource.isNot307And4xxException(cause)) {
+                            log.error("[{}] Failed to delete tenant {}", clientAppId, tenant, cause);
+                        }
+                    }
                     if (cause instanceof IllegalStateException) {
                         asyncResponse.resume(new RestException(Status.CONFLICT, cause));
                     } else {

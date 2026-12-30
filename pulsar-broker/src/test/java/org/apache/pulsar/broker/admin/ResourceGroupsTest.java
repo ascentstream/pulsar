@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.expectThrows;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -108,9 +109,8 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest  {
         assertEquals(gotRgNames, expectedRgNames);
 
         // delete a non existent resourcegroup
-        assertThatThrownBy(() -> {
-            admin.resourcegroups().getResourceGroup("test-resourcegroup-invalid");
-        }).isInstanceOf(PulsarAdminException.class);
+        expectThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.resourcegroups().deleteResourceGroup("test-resourcegroup-invalid"));
 
         // delete the ResourceGroups we created.
         Iterator<String> rgIterator = expectedRgNames.iterator();
@@ -139,16 +139,13 @@ public class ResourceGroupsTest extends MockedPulsarServiceBaseTest  {
         admin.namespaces().setNamespaceResourceGroup(testNameSpace, "test-resourcegroup-three");
         Awaitility.await().untilAsserted(() -> assertNotNull(pulsar.getResourceGroupServiceManager()
                 .getNamespaceResourceGroup(NamespaceName.get(testNameSpace))));
-        // try deleting the resourcegroup, should fail
-        assertThatThrownBy(() -> {
-            admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three");
-        }).isInstanceOf(PulsarAdminException.class);
-
+        PulsarAdminException.ConflictException error = expectThrows(PulsarAdminException.ConflictException.class,
+                () -> admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three"));
+        assertEquals(error.getStatusCode(), 409);
         // remove resourcegroup from namespace
         admin.namespaces().removeNamespaceResourceGroup(testNameSpace);
         Awaitility.await().untilAsserted(() -> assertNull(pulsar.getResourceGroupServiceManager()
                 .getNamespaceResourceGroup(NamespaceName.get(testNameSpace))));
-
         admin.resourcegroups().deleteResourceGroup("test-resourcegroup-three");
     }
 

@@ -216,6 +216,11 @@ public abstract class PulsarWebResource {
         if (!config().isAuthenticationEnabled() || !config().isAuthorizationEnabled()) {
             return CompletableFuture.completedFuture(null);
         }
+        return checkSuperUserAccessAsync();
+    }
+
+    /** Check the authenticated caller and any proxied principal using the configured authorization provider. */
+    protected CompletableFuture<Void> checkSuperUserAccessAsync() {
         String appId = clientAppId();
         if (log.isDebugEnabled()) {
             log.debug("[{}] Check super user access: Authenticated: {} -- Role: {}", uri.getRequestUri(),
@@ -334,7 +339,6 @@ public abstract class PulsarWebResource {
                     if (tenantInfoOptional.isEmpty()) {
                         throw new RestException(Status.NOT_FOUND, "Tenant does not exist");
                     }
-                    TenantInfo tenantInfo = tenantInfoOptional.get();
                     if (pulsar.getConfiguration().isAuthenticationEnabled() && pulsar.getConfiguration()
                             .isAuthorizationEnabled()) {
                         if (!isClientAuthenticated(clientAppId)) {
@@ -366,15 +370,8 @@ public abstract class PulsarWebResource {
                         } else {
                             return pulsar.getBrokerService()
                                     .getAuthorizationService()
-                                    .isSuperUser(clientAppId, authenticationData)
-                                    .thenCompose(isSuperUser -> {
-                                        if (!isSuperUser) {
-                                            return pulsar.getBrokerService().getAuthorizationService()
-                                                    .isTenantAdmin(tenant, clientAppId, tenantInfo, authenticationData);
-                                        } else {
-                                            return CompletableFuture.completedFuture(true);
-                                        }
-                                    }).thenAccept(authorized -> {
+                                    .isSuperUserOrTenantAdmin(tenant, clientAppId, authenticationData)
+                                    .thenAccept(authorized -> {
                                         if (!authorized) {
                                             throw new RestException(Status.UNAUTHORIZED,
                                                     "Don't have permission to administrate resources on this tenant");
@@ -584,15 +581,37 @@ public abstract class PulsarWebResource {
         }
     }
 
+    /**
+     * Parses a bundle range of the form {@code <lower>_<upper>} without looking at the bundles of any namespace.
+     *
+     * @throws IllegalArgumentException if the range is not made of exactly two valid boundaries
+     */
+    protected static Range<Long> parseBundleRange(String bundleRange) {
+        checkArgument(bundleRange.contains("_"), "Invalid bundle range: " + bundleRange);
+        // limit -1 keeps trailing empty strings, so a range without an upper boundary is not silently shortened
+        String[] boundaries = bundleRange.split("_", -1);
+        checkArgument(boundaries.length == 2, "Invalid bundle range: " + bundleRange);
+        Long lowerEndpoint = Long.decode(boundaries[0]);
+        Long upperEndpoint = Long.decode(boundaries[1]);
+        return Range.range(lowerEndpoint, BoundType.CLOSED, upperEndpoint,
+                (upperEndpoint.equals(NamespaceBundles.FULL_UPPER_BOUND)) ? BoundType.CLOSED : BoundType.OPEN);
+    }
+
+    /**
+     * Fails with 412 Precondition Failed if the bundle range is malformed. Does not check that the bundle exists.
+     */
+    protected static void validateBundleRangeFormat(String bundleRange) {
+        try {
+            parseBundleRange(bundleRange);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Response.Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
     protected CompletableFuture<NamespaceBundle> validateNamespaceBundleRangeAsync(NamespaceName fqnn,
             String bundleRange) {
         try {
-            checkArgument(bundleRange.contains("_"), "Invalid bundle range: " + bundleRange);
-            String[] boundaries = bundleRange.split("_");
-            Long lowerEndpoint = Long.decode(boundaries[0]);
-            Long upperEndpoint = Long.decode(boundaries[1]);
-            Range<Long> hashRange = Range.range(lowerEndpoint, BoundType.CLOSED, upperEndpoint,
-                    (upperEndpoint.equals(NamespaceBundles.FULL_UPPER_BOUND)) ? BoundType.CLOSED : BoundType.OPEN);
+            Range<Long> hashRange = parseBundleRange(bundleRange);
             NamespaceBundle nsBundle = pulsar().getNamespaceService().getNamespaceBundleFactory().getBundle(fqnn,
                     hashRange);
             return pulsar().getNamespaceService().getNamespaceBundleFactory().getBundlesAsync(fqnn)
@@ -601,8 +620,11 @@ public abstract class PulsarWebResource {
                             nsBundles.validateBundle(nsBundle);
                             return nsBundle;
                         } catch (IllegalArgumentException e) {
-                            log.error("Invalid bundle range, namespace={}, bundleRange={}",
-                                            fqnn.toString(), bundleRange, e);
+                            // A client error answered with 412, so it is not logged at ERROR.
+                            if (log.isDebugEnabled()) {
+                                log.debug("Invalid bundle range, namespace={}, bundleRange={}",
+                                        fqnn.toString(), bundleRange, e);
+                            }
                             throw new RestException(Response.Status.PRECONDITION_FAILED, e.getMessage());
                         } catch (Exception e) {
                             log.error("Failed to validate namespace bundle, namespace={}, bundleRange={}",
@@ -611,8 +633,11 @@ public abstract class PulsarWebResource {
                         }
                     });
         } catch (IllegalArgumentException e) {
-            log.error("[{}] Invalid bundle range {}/{}, {}", clientAppId(), fqnn.toString(),
-                    bundleRange, e.getMessage());
+            // A client error answered with 412, so it is not logged at ERROR.
+            if (log.isDebugEnabled()) {
+                log.debug("[{}] Invalid bundle range {}/{}, {}", clientAppId(), fqnn.toString(),
+                        bundleRange, e.getMessage());
+            }
             return CompletableFuture.failedFuture(
                     new RestException(Response.Status.PRECONDITION_FAILED, e.getMessage()));
         } catch (Exception e) {

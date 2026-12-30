@@ -20,7 +20,7 @@
 
 # DEPENDENCIES:  unittest2,mock
 
-from mock import Mock
+from mock import Mock, patch
 import sys
 sys.modules['prometheus_client'] = Mock()
 sys.modules['bookkeeper'] = Mock()
@@ -31,8 +31,9 @@ sys.modules['bookkeeper.proto'] = Mock()
 sys.modules['bookkeeper.proto.stream_pb2'] = Mock()
 
 from contextimpl import ContextImpl
-from python_instance import PythonInstance, InstanceConfig
+from python_instance import PythonInstance, InstanceConfig, InternalQuitMessage
 from pulsar import Message
+import pulsar
 
 import Function_pb2
 import log
@@ -120,6 +121,32 @@ class TestPropertiesForwarding(unittest.TestCase):
     
     return instance, mock_producer
 
+  @patch('python_instance.os.kill')
+  def test_effectively_once_publish_failure(self, kill):
+    instance, producer = self._setup_mock_instance(False)
+    instance.effectively_once = True
+    instance.contextimpl.get_message_partition_index.return_value = -1
+    instance.contextimpl.get_message_sequence_id.return_value = 7
+    instance.function_class = Mock()
+    instance.function_class.process.side_effect = ["result", None]
+    first, second = Mock(), Mock()
+    first.message.message_id().serialize.return_value = b'id'
+    instance.queue = Mock()
+    instance.queue.get.side_effect = [first, second, InternalQuitMessage(True)]
+    producer.send.side_effect = RuntimeError("publish failed")
+    instance.actual_execution()
+    kill.assert_called_once()
+    first.consumer.acknowledge_cumulative.assert_not_called()
+    second.consumer.acknowledge_cumulative.assert_not_called()
+
+    # Replay uses the original sequence id. A filtered input can now advance the cursor.
+    producer.send.side_effect = None
+    instance.process_result("result", first)
+    instance.process_result(None, second)
+    self.assertEqual([call[1]['sequence_id'] for call in producer.send.call_args_list], [7, 7])
+    first.consumer.acknowledge_cumulative.assert_called_once_with(first.message)
+    second.consumer.acknowledge_cumulative.assert_called_once_with(second.message)
+
   def test_forwards_properties(self):
     instance, mock_producer = self._setup_mock_instance(forward_property=True)
     
@@ -148,6 +175,27 @@ class TestPropertiesForwarding(unittest.TestCase):
     args, kwargs = mock_producer.send_async.call_args
     self.assertNotIn("custom-key", kwargs['properties'])
     self.assertIn("__pfn_input_topic__", kwargs['properties'])
+
+class TestSinkProducerBatchingConfig(unittest.TestCase):
+  """The sink (output topic) producer must be built from the function's producerSpec."""
+
+  def _create_producer_kwargs(self, function_details):
+    mock_pulsar_client = Mock()
+    mock_pulsar_client.create_producer.return_value = Mock()
+    instance = PythonInstance('test_instance', 'test_func', '1.0', function_details, 100, 30,
+                              'user_code', mock_pulsar_client, Mock(), 'test_cluster', 'test_url', None)
+    instance.get_schema = Mock(return_value="DEFAULT_SCHEMA")
+    instance.get_crypto_reader = Mock(return_value=None)
+    instance.setup_producer()
+    _, kwargs = mock_pulsar_client.create_producer.call_args
+    return kwargs
+
+  def test_effectively_once_skips_batch_timer(self):
+    details = Function_pb2.FunctionDetails()
+    details.sink.topic = "test_sink_topic"
+    details.processingGuarantees = Function_pb2.ProcessingGuarantees.Value("EFFECTIVELY_ONCE")
+    self.assertFalse(self._create_producer_kwargs(details)["batching_enabled"])
+
 
 class TestNegativeAckRedeliveryDelay(unittest.TestCase):
   """Covers SourceSpec.negativeAckRedeliveryDelayMs reaching the consumer.
@@ -184,3 +232,113 @@ class TestNegativeAckRedeliveryDelay(unittest.TestCase):
     args = self._instance(delay_ms=250).get_negative_ack_args()
     self.assertIsInstance(args, dict)
     self.assertEqual(["negative_ack_redelivery_delay_ms"], list(args.keys()))
+
+
+class TestConsumerCryptoFailureAction(unittest.TestCase):
+  """Covers ConsumerSpec.cryptoSpec.consumerCryptoFailureAction reaching the consumer.
+
+  The Java runtime applies the configured action in PulsarSource (cb.cryptoFailureAction(...));
+  the Python runtime dropped it, so the client default (FAIL) always applied and a configured
+  DISCARD or CONSUME was silently ignored.
+  """
+
+  def _instance_and_consumer_conf(self, failure_action=None, with_crypto_spec=False):
+    function_details = Function_pb2.FunctionDetails()
+    function_details.sink.topic = "test_sink_topic"
+    consumer_spec = function_details.source.inputSpecs["test_input_topic"]
+    if failure_action is not None:
+      consumer_spec.cryptoSpec.consumerCryptoFailureAction = failure_action
+    elif with_crypto_spec:
+      # a cryptoSpec present with the action left unset reads as the proto3 default (FAIL)
+      consumer_spec.cryptoSpec.cryptoKeyReaderClassName = "test.CryptoKeyReader"
+
+    instance = PythonInstance('test_instance', 'test_func', '1.0', function_details, 100, 30,
+                              'user_code', Mock(), Mock(), 'test_cluster', 'test_url', None)
+    consumer_conf = instance.instance_config.function_details.source.inputSpecs["test_input_topic"]
+    return instance, consumer_conf
+
+  def test_action_is_omitted_without_a_crypto_spec(self):
+    # subscribe() validates crypto_failure_action with _check_type rather than
+    # _check_type_or_none, so it must be omitted rather than passed as None - passing None
+    # would fail for every function that does not configure crypto at all.
+    instance, consumer_conf = self._instance_and_consumer_conf()
+    self.assertEqual({}, instance.get_crypto_failure_action_args(consumer_conf))
+
+  def test_unset_action_in_a_present_crypto_spec_keeps_the_client_default(self):
+    # proto3 enum default (FAIL) equals the client default, so a cryptoSpec that does not set
+    # the action leaves the pre-change behavior in place.
+    instance, consumer_conf = self._instance_and_consumer_conf(with_crypto_spec=True)
+    args = instance.get_crypto_failure_action_args(consumer_conf)
+    self.assertEqual(pulsar.ConsumerCryptoFailureAction.FAIL, args["crypto_failure_action"])
+
+  def test_discard_is_forwarded(self):
+    instance, consumer_conf = self._instance_and_consumer_conf(
+        failure_action=Function_pb2.CryptoSpec.FailureAction.Value("DISCARD"))
+    args = instance.get_crypto_failure_action_args(consumer_conf)
+    self.assertEqual(pulsar.ConsumerCryptoFailureAction.DISCARD, args["crypto_failure_action"])
+
+  def test_consume_is_forwarded(self):
+    instance, consumer_conf = self._instance_and_consumer_conf(
+        failure_action=Function_pb2.CryptoSpec.FailureAction.Value("CONSUME"))
+    args = instance.get_crypto_failure_action_args(consumer_conf)
+    self.assertEqual(pulsar.ConsumerCryptoFailureAction.CONSUME, args["crypto_failure_action"])
+
+  def test_producer_only_send_falls_back_to_fail(self):
+    # SEND only exists for producers; a consumer cannot honor it, so fall back to the client
+    # default rather than crash the instance at startup.
+    instance, consumer_conf = self._instance_and_consumer_conf(
+        failure_action=Function_pb2.CryptoSpec.FailureAction.Value("SEND"))
+    args = instance.get_crypto_failure_action_args(consumer_conf)
+    self.assertEqual(pulsar.ConsumerCryptoFailureAction.FAIL, args["crypto_failure_action"])
+
+  def test_result_is_splattable_into_subscribe_kwargs(self):
+    # The value is consumed via consumer_args.update(...), so it must be a dict with exactly the
+    # keyword subscribe() expects.
+    instance, consumer_conf = self._instance_and_consumer_conf(
+        failure_action=Function_pb2.CryptoSpec.FailureAction.Value("DISCARD"))
+    args = instance.get_crypto_failure_action_args(consumer_conf)
+    self.assertIsInstance(args, dict)
+    self.assertEqual(["crypto_failure_action"], list(args.keys()))
+
+
+class TestGetCryptoReader(unittest.TestCase):
+  """Covers get_crypto_reader() for functions that do not configure crypto.
+
+  An unset cryptoSpec reads as an empty default message rather than None, so every function
+  without crypto used to log "Failed to load the crypto key reader from spec" for its producer
+  and for each input topic (json.loads("") raised).
+  """
+
+  def _instance(self):
+    function_details = Function_pb2.FunctionDetails()
+    function_details.sink.topic = "test_sink_topic"
+    return PythonInstance('test_instance', 'test_func', '1.0', function_details, 100, 30,
+                          'user_code', Mock(), Mock(), 'test_cluster', 'test_url', None)
+
+  def test_unset_crypto_spec_yields_no_reader_and_no_error(self):
+    instance = self._instance()
+    details = instance.instance_config.function_details
+    for label, crypto_spec in (("producer", details.sink.producerSpec.cryptoSpec),
+                               ("consumer", details.source.inputSpecs["test_input_topic"].cryptoSpec),
+                               ("None", None)):
+      with self.subTest(spec=label), patch('python_instance.Log') as log_mock:
+        self.assertIsNone(instance.get_crypto_reader(crypto_spec))
+        log_mock.error.assert_not_called()
+
+  def test_partial_default_reader_config_still_logs_an_error(self):
+    # A spec that does configure the default reader but leaves out a key path is a
+    # misconfiguration, so it must still be reported rather than silently disable encryption.
+    crypto_spec = Function_pb2.CryptoSpec()
+    crypto_spec.cryptoKeyReaderConfig = '{"public_key_path": "/keys/public.pem"}'
+    with patch('python_instance.Log') as log_mock:
+      self.assertIsNone(self._instance().get_crypto_reader(crypto_spec))
+      log_mock.error.assert_called_once()
+
+  def test_custom_reader_class_without_config_is_built_with_no_arguments(self):
+    crypto_spec = Function_pb2.CryptoSpec()
+    crypto_spec.cryptoKeyReaderClassName = "test.CryptoKeyReader"
+    reader_class = Mock()
+    with patch('python_instance.util.import_class', return_value=reader_class):
+      reader = self._instance().get_crypto_reader(crypto_spec)
+    reader_class.assert_called_once_with()
+    self.assertIs(reader_class.return_value, reader)

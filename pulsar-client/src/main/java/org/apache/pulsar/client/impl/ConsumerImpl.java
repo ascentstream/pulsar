@@ -27,6 +27,8 @@ import static org.apache.pulsar.common.util.SafeCollectionUtils.longArrayToList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
@@ -57,6 +59,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -96,6 +99,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
 import org.apache.pulsar.client.impl.metrics.Counter;
@@ -133,6 +137,7 @@ import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.BackoffBuilder;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
+import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.common.util.ExceptionHandler;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
@@ -155,10 +160,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @SuppressWarnings("unused")
     private volatile int availablePermits = 0;
 
+    // Never acquire this or incomingQueueLock while holding receiverQueuePermitLock: memory-triggered resizes
+    // can run while incomingQueueLock is held, whereas redelivery acquires this before incomingQueueLock.
+    private final Object receiverQueuePermitLock = new Object();
+    // Guarded by receiverQueuePermitLock.
+    private ReceiverQueuePermitPhase receiverQueuePermitPhase = ReceiverQueuePermitPhase.SUBSCRIBING;
+
+    private enum ReceiverQueuePermitPhase {
+        SUBSCRIBING,
+        AWAITING_INITIAL_PERMITS,
+        INITIALIZED
+    }
+
     protected volatile MessageId lastDequeuedMessageId = MessageId.earliest;
     private volatile MessageId lastMessageIdInBroker = MessageId.earliest;
 
     private final long lookupDeadline;
+    private final long maxMessageUncompressedSize;
 
     @SuppressWarnings("rawtypes")
     private static final AtomicLongFieldUpdater<ConsumerImpl> SUBSCRIBE_DEADLINE_UPDATER = AtomicLongFieldUpdater
@@ -335,6 +353,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         this.startMessageRollbackDurationInSec = startMessageRollbackDurationInSec;
         AVAILABLE_PERMITS_UPDATER.set(this, 0);
         this.lookupDeadline = System.currentTimeMillis() + client.getConfiguration().getLookupTimeoutMs();
+        this.maxMessageUncompressedSize = resolveMaxMessageUncompressedSize(client.getConfiguration(),
+                DirectMemoryUtils.jvmMaxDirectMemory());
         this.partitionIndex = partitionIndex;
         this.hasParentConsumer = hasParentConsumer;
         this.parentConsumerHasListener = parentConsumerHasListener;
@@ -402,6 +422,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         } else {
             this.acknowledgmentsGroupingTracker =
                     NonPersistentAcknowledgmentGroupingTracker.of();
+            if (conf.getAckTimeoutMillis() > 0) {
+                log.warn("[{}] Ignoring the configured ack timeout of {} ms: a non-persistent topic keeps nothing to"
+                        + " replay, so unacknowledged messages can never be redelivered", topic,
+                        conf.getAckTimeoutMillis());
+            }
         }
 
         if (conf.getDeadLetterPolicy() != null) {
@@ -479,49 +504,63 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> unsubscribeAsync(boolean force) {
-        if (getState() == State.Closing || getState() == State.Closed) {
-            return FutureUtil
-                    .failedFuture(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+        final ClientCnx cnx;
+        final long cnxEpoch;
+        synchronized (this) {
+            if (getState() == State.Closing || getState() == State.Closed) {
+                return FutureUtil
+                        .failedFuture(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+            }
+            cnx = cnx();
+            if (!isConnected(cnx)) {
+                return FutureUtil.failedFuture(new PulsarClientException.NotConnectedException(
+                        String.format("The client is not connected to the broker when unsubscribing the "
+                                + "subscription %s of the topic %s", subscription, topicName.toString())));
+            }
+            setState(State.Closing);
+            cnxEpoch = connectionHandler.getEpoch();
         }
         final CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
-        if (isConnected()) {
-            setState(State.Closing);
-            long requestId = client.newRequestId();
-            ByteBuf unsubscribe = Commands.newUnsubscribe(consumerId, requestId, force);
-            ClientCnx cnx = cnx();
-            cnx.sendRequestWithId(unsubscribe, requestId).thenRun(() -> {
-                closeConsumerTasks();
-                deregisterFromClientCnx();
-                client.cleanupConsumer(this);
-                log.info("[{}][{}] Successfully unsubscribed from topic", topic, subscription);
-                setState(State.Closed);
-                unsubscribeFuture.complete(null);
-            }).exceptionally(e -> {
-                log.error("[{}][{}] Failed to unsubscribe: {}", topic, subscription, e.getCause().getMessage());
-                setState(State.Ready);
-                unsubscribeFuture.completeExceptionally(
-                        PulsarClientException.wrap(e.getCause(),
-                                String.format("Failed to unsubscribe the subscription %s of topic %s",
-                                        subscription, topicName.toString())));
-                return null;
-            });
-        } else {
+        long requestId = client.newRequestId();
+        ByteBuf unsubscribe = Commands.newUnsubscribe(consumerId, requestId, force);
+        cnx.sendRequestWithId(unsubscribe, requestId).thenRun(() -> {
+            closeConsumerTasks();
+            deregisterFromClientCnx();
+            client.cleanupConsumer(this);
+            log.info("[{}][{}] Successfully unsubscribed from topic", topic, subscription);
+            setState(State.Closed);
+            closeInterceptors();
+            // fail all pending-receive futures to notify application, as the close path does
+            failPendingReceive().whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
+        }).exceptionally(e -> {
+            log.error("[{}][{}] Failed to unsubscribe: {}", topic, subscription, e.getCause().getMessage());
+            synchronized (ConsumerImpl.this) {
+                if (getState() == State.Closing) {
+                    setState(State.Ready);
+                    // This subscription remains usable after a broker rejection. Return credits deferred
+                    // by listener completion or resume(), unless a new connection attempt has replaced it.
+                    if (cnx() == cnx && connectionHandler.getEpoch() == cnxEpoch) {
+                        flushAvailablePermitsToBroker(cnx);
+                    }
+                }
+            }
             unsubscribeFuture.completeExceptionally(
-                    new PulsarClientException.NotConnectedException(
-                            String.format("The client is not connected to the broker when unsubscribing the "
-                                    + "subscription %s of the topic %s", subscription, topicName.toString())));
-        }
+                    PulsarClientException.wrap(e.getCause(),
+                            String.format("Failed to unsubscribe the subscription %s of topic %s",
+                                    subscription, topicName.toString())));
+            return null;
+        });
         return unsubscribeFuture;
     }
 
     @Override
     public int minReceiverQueueSize() {
-        int size = Math.min(INITIAL_RECEIVER_QUEUE_SIZE, maxReceiverQueueSize);
+        int size = INITIAL_RECEIVER_QUEUE_SIZE;
         if (batchReceivePolicy.getMaxNumMessages() > 0) {
             // consumerImpl may store (half-1) permits locally.
             size = Math.max(size, 2 * batchReceivePolicy.getMaxNumMessages() - 2);
         }
-        return size;
+        return Math.min(size, maxReceiverQueueSize);
     }
 
     @Override
@@ -531,7 +570,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
             }
-            message = incomingMessages.take();
+            message = incomingMessages.takeWithTerminationSignal();
+            if (message == null) {
+                // The queue was terminated by close(), the thread was not interrupted: leave its interrupt flag alone.
+                stats.incrementNumReceiveFailed();
+                throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+            }
             messageProcessed(message);
             return beforeConsume(message);
         } catch (InterruptedException e) {
@@ -613,6 +657,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 expectMoreIncomingMessages();
                 OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
                 pendingBatchReceives.add(opBatchReceive);
+                flushBatchReceivePermits();
                 triggerBatchReceiveTimeoutTask();
                 cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
             }
@@ -888,7 +933,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 topic, subscription, cnx.ctx().channel(), consumerId);
 
         long requestId = client.newRequestId();
-        if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+        if (isSeekSent()) {
             acknowledgmentsGroupingTracker.flushAndClean();
         }
 
@@ -897,9 +942,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         + client.getConfiguration().getOperationTimeoutMs());
 
         int currentSize;
+        long cnxEpoch;
         synchronized (this) {
             currentSize = incomingMessages.size();
+            synchronized (receiverQueuePermitLock) {
+                receiverQueuePermitPhase = ReceiverQueuePermitPhase.SUBSCRIBING;
+            }
             setClientCnx(cnx);
+            cnxEpoch = connectionHandler.getEpoch();
             clearReceiverQueue(true);
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
@@ -938,18 +988,42 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // synchronized this, because redeliverUnAckMessage eliminate the epoch inconsistency between them
         final CompletableFuture<Void> future = new CompletableFuture<>();
         synchronized (this) {
+            // Use the current epoch to subscribe.
+            long subscribeEpoch = CONSUMER_EPOCH.get(this);
             ByteBuf request = Commands.newSubscribe(topic, subscription, consumerId, requestId, getSubType(),
                     priorityLevel, consumerName, isDurable, startMessageIdData, metadata, readCompacted,
                     conf.getReplicateSubscriptionState(),
                     InitialPosition.valueOf(subscriptionInitialPosition.getValue()),
                     startMessageRollbackDuration, si, createTopicIfDoesNotExist, conf.getKeySharedPolicy(),
-                    // Use the current epoch to subscribe.
-                    conf.getSubscriptionProperties(), CONSUMER_EPOCH.get(this));
+                    conf.getSubscriptionProperties(), subscribeEpoch);
 
             cnx.sendRequestWithId(request, requestId).thenRun(() -> {
                 synchronized (ConsumerImpl.this) {
+                    if (connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
+                        if (log.isDebugEnabled()) {
+                            log.debug("[{}][{}] Ignoring the response to a superseded subscribe attempt on {}",
+                                    topic, subscription, cnx.channel());
+                        }
+                        return;
+                    }
                     if (changeToReadyState()) {
-                        consumerIsReconnectedToBroker(cnx, currentSize);
+                        // Send the acks that waited for the subscription before any other command on the new
+                        // connection, including the permits consumerIsReconnectedToBroker() sends for a zero-queue
+                        // consumer, so the broker has them when it starts dispatching and does not redeliver the
+                        // acknowledged messages.
+                        acknowledgmentsGroupingTracker.flush();
+                        synchronized (receiverQueuePermitLock) {
+                            // A redeliver while the subscribe was in flight bumped the epoch without sending it, and
+                            // the broker created the consumer with the subscribe's epoch: send the current one before
+                            // any permits, or every message dispatched with the older epoch is discarded.
+                            long consumerEpoch = CONSUMER_EPOCH.get(ConsumerImpl.this);
+                            if (consumerEpoch != subscribeEpoch) {
+                                cnx.ctx().writeAndFlush(Commands.newRedeliverUnacknowledgedMessages(
+                                        consumerId, consumerEpoch), cnx.ctx().voidPromise());
+                            }
+                            consumerIsReconnectedToBroker(cnx, currentSize);
+                            receiverQueuePermitPhase = ReceiverQueuePermitPhase.AWAITING_INITIAL_PERMITS;
+                        }
                     } else {
                         // Consumer was closed while reconnecting, close the connection to make sure the broker
                         // drops the consumer on its side
@@ -967,29 +1041,46 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 boolean firstTimeConnect = subscribeFuture.complete(this);
                 // if the consumer is not partitioned or is re-connected and is partitioned, we send the flow
                 // command to receive messages.
-                if (!(firstTimeConnect && hasParentConsumer) && getCurrentReceiverQueueSize() != 0) {
-                    increaseAvailablePermits(cnx, getCurrentReceiverQueueSize());
+                if (!(firstTimeConnect && hasParentConsumer)) {
+                    initializeReceiverQueuePermits(cnx, cnxEpoch);
                 }
                 future.complete(null);
             }).exceptionally((e) -> {
-                deregisterFromClientCnx();
-                if (getState() == State.Closing || getState() == State.Closed) {
-                    // Consumer was closed while reconnecting, close the connection to make sure the broker
-                    // drops the consumer on its side
-                    cnx.channel().close();
-                    future.complete(null);
-                    return null;
-                }
-                log.warn("[{}][{}] Failed to subscribe to topic on {}", topic,
-                        subscription, cnx.channel().remoteAddress());
+                // A timeout fails the attempt on another thread than the connection's. Holding the lock under which
+                // a newer attempt registers on a connection, end this attempt and clean it up before a newer attempt
+                // can register. Once ended, a disconnection no longer reconnects the consumer: completing this
+                // attempt's future below does.
+                synchronized (ConsumerImpl.this) {
+                    if (!connectionHandler.endAttempt(cnx, cnxEpoch)) {
+                        // The consumer was disconnected from cnx, or subscribed again, while this attempt was
+                        // pending. Its failure must neither unregister the consumer from its current connection nor
+                        // reconnect it, so the attempt's future is left incomplete.
+                        if (log.isDebugEnabled()) {
+                            log.debug("[{}][{}] Ignoring the failure of a superseded subscribe attempt on {}: {}",
+                                    topic, subscription, cnx.channel(),
+                                    e.getCause() != null ? e.getCause().getMessage() : e.getMessage());
+                        }
+                        return null;
+                    }
+                    deregisterFromClientCnx();
+                    if (getState() == State.Closing || getState() == State.Closed) {
+                        // Consumer was closed while reconnecting, close the connection to make sure the broker
+                        // drops the consumer on its side
+                        cnx.channel().close();
+                        future.complete(null);
+                        return null;
+                    }
+                    log.warn("[{}][{}] Failed to subscribe to topic on {}", topic,
+                            subscription, cnx.channel().remoteAddress());
 
-                if (e.getCause() instanceof PulsarClientException.TimeoutException) {
-                    // Creating the consumer has timed out. We need to ensure the broker closes the consumer
-                    // in case it was indeed created, otherwise it might prevent new create consumer operation,
-                    // since we are not necessarily closing the connection.
-                    long closeRequestId = client.newRequestId();
-                    ByteBuf cmd = Commands.newCloseConsumer(consumerId, closeRequestId, null, null);
-                    cnx.sendRequestWithId(cmd, closeRequestId);
+                    if (e.getCause() instanceof PulsarClientException.TimeoutException) {
+                        // Creating the consumer has timed out. We need to ensure the broker closes the consumer
+                        // in case it was indeed created, otherwise it might prevent new create consumer operation,
+                        // since we are not necessarily closing the connection.
+                        long closeRequestId = client.newRequestId();
+                        ByteBuf cmd = Commands.newCloseConsumer(consumerId, closeRequestId, null, null);
+                        cnx.sendRequestWithId(cmd, closeRequestId);
+                    }
                 }
 
                 final boolean retriable = PulsarClientException.isRetriableError(e.getCause());
@@ -1008,6 +1099,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     fail(throwable);
 
                     closeConsumerTasks();
+                    closeInterceptors();
                     subscribeFuture.completeExceptionally(throwable);
                     client.cleanupConsumer(this);
                 } else if (unrecoverable) {
@@ -1068,6 +1160,27 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         AVAILABLE_PERMITS_UPDATER.set(this, 0);
     }
 
+    void initializeReceiverQueuePermits() {
+        synchronized (receiverQueuePermitLock) {
+            initializeReceiverQueuePermits(cnx(), connectionHandler.getEpoch());
+        }
+    }
+
+    private void initializeReceiverQueuePermits(ClientCnx cnx, long cnxEpoch) {
+        synchronized (receiverQueuePermitLock) {
+            // A failed unsubscribe restores Ready from Closing without a new subscription or initial grant.
+            if (cnx == null || connectionHandler.isSupersededAttempt(cnx, cnxEpoch)
+                    || receiverQueuePermitPhase != ReceiverQueuePermitPhase.AWAITING_INITIAL_PERMITS) {
+                return;
+            }
+            // A resize before initialization is included in this snapshot; later resizes grant only their delta.
+            // Add the initial grant under the same lock as the subscription's available-permit reset.
+            int permits = getCurrentReceiverQueueSize();
+            receiverQueuePermitPhase = ReceiverQueuePermitPhase.INITIALIZED;
+            increaseAvailablePermits(cnx, permits);
+        }
+    }
+
     /**
      * Clear the internal receiver queue and returns the message id of what was the 1st message in the queue that was
      * not seen by the application.
@@ -1082,9 +1195,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         currentMessageQueue.forEach(this::discardIncomingMessage);
 
         CompletableFuture<Void> seekFuture = this.seekFuture;
-        MessageIdAdv seekMessageId = this.seekMessageId;
 
-        if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+        if (isSeekSent()) {
             if (updateStartMessageId) {
                 startMessageId = seekMessageId;
             }
@@ -1156,6 +1268,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     log.info("[{}] Consumer creation failed for consumer {} after timeout", topic, consumerId);
                 }
                 closeConsumerTasks();
+                closeInterceptors();
                 deregisterFromClientCnx();
                 client.cleanupConsumer(this);
                 return false;
@@ -1173,7 +1286,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     @Override
-    public synchronized CompletableFuture<Void> closeAsync() {
+    public CompletableFuture<Void> closeAsync() {
+        CompletableFuture<Void> closeFuture = closeConsumerAsync();
+        // A seek that the broker confirmed while the consumer was disconnected waits for the reconnection, which a
+        // closed consumer never makes. Complete it outside the consumer's lock, since this runs the application's
+        // callbacks. Closing a child consumer directly does not need this: its seek never waits for a reconnection.
+        CompletableFuture<Void> seekFuture = this.seekFuture;
+        if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
+            seekFuture.complete(null);
+        }
+        return closeFuture;
+    }
+
+    private synchronized CompletableFuture<Void> closeConsumerAsync() {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
 
         ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(4);
@@ -1209,7 +1334,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             closeConsumerTasks();
             deregisterFromClientCnx();
             client.cleanupConsumer(this);
-            failPendingReceive().whenComplete((r, t) -> closeFuture.complete(null));
+            failPendingReceive().whenComplete((r, t) -> {
+                closeInterceptors();
+                closeFuture.complete(null);
+            });
             return compositeCloseFuture;
         }
 
@@ -1249,6 +1377,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // fail all pending-receive futures to notify application
         failPendingReceive().whenComplete((r, t) -> {
+            closeInterceptors();
             if (exception != null) {
                 closeFuture.completeExceptionally(exception);
             } else {
@@ -1477,10 +1606,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         DecryptResult decryptResult = decryptPayloadIfNeeded(messageId, redeliveryCount, msgMetadata, headersAndPayload,
-                cnx);
+                cnx, ackSet);
 
         if (decryptResult.shouldDiscard()) {
-            // Message was discarded or CryptoKeyReader isn't implemented
+            // DISCARD already returns permits in discardMessage. FAIL leaves the message unacknowledged.
+            if (conf.getCryptoFailureAction() == ConsumerCryptoFailureAction.FAIL) {
+                increaseAvailablePermits(cnx, ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages);
+            }
             return;
         }
 
@@ -1490,10 +1622,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // uncompress decryptedPayload and release decryptedPayload-ByteBuf
         ByteBuf uncompressedPayload = (isMessageUndecryptable || isChunkedMessage) ? decryptedPayload.retain()
-                : uncompressPayloadIfNeeded(messageId, msgMetadata, decryptedPayload, cnx, true);
+                : uncompressPayloadIfNeeded(messageId, msgMetadata, decryptedPayload, cnx, true, 1,
+                        ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages,
+                        redeliveryCount);
         decryptedPayload.release();
         if (uncompressedPayload == null) {
-            // Message was discarded on decompression error
+            // Message was discarded, or skipped and left unacknowledged when it could not be decompressed
             return;
         }
 
@@ -1564,37 +1698,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
                 try {
                     uncompressedPayload = uncompressPayloadIfNeeded(messageId, msgMetadata, compressedAssembledPayload,
-                            cnx, false);
+                            cnx, false, chunkedMessageIds.length, 1, redeliveryCount);
                 } finally {
                     // The assembled buffer is detached from any ctx, so nothing else can release it: do so here even
-                    // if decompression throws, or it would leak together with the message ids acked below.
+                    // if decompression throws.
                     compressedAssembledPayload.release();
                 }
                 if (uncompressedPayload == null) {
-                    // The ctx is already out of chunkedMessagesMap and the expiry queue, so the earlier chunks'
-                    // message ids can no longer be reached by the expiry sweep. Ack them here, mirroring
-                    // removeChunkMessage's autoAck semantics, so a decompression failure doesn't leave them as a
-                    // permanent ack hole. The last entry is skipped: it's the same (ledgerId, entryId) as the
-                    // `messageId` passed to uncompressPayloadIfNeeded above, which its failure path
-                    // (discardCorruptedMessage) already acked directly.
-                    for (int i = 0; i < chunkedMessageIds.length - 1; i++) {
-                        MessageIdImpl chunkedMessageId = chunkedMessageIds[i];
-                        if (chunkedMessageId != null) {
-                            doAcknowledge(chunkedMessageId, AckType.Individual, Collections.emptyMap(), null);
-                        }
-                    }
+                    // uncompressPayloadIfNeeded left all the chunks unacknowledged, so they stay in the subscription
                     return;
                 }
             }
 
-            // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(msgId) && isPriorEntryIndex(messageId.getEntryId())) {
-                // We need to discard entries that were prior to startMessageId
-                if (log.isDebugEnabled()) {
-                    log.debug("[{}] [{}] Ignoring message from before the startMessageId: {}", subscription,
-                            consumerName, startMessageId);
-                }
-
+            final int chargedPermits = ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages;
+            if (isEntryBeforeStart(msgId)) {
                 uncompressedPayload.release();
                 // This message is dropped instead of being delivered to the application, so its
                 // outstanding flow-control permit is never returned via messageProcessed(). Refund
@@ -1602,7 +1719,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // permit per message, minus the batch indexes it reports as already acked via ackSet (set
                 // bits are the still-unacked indexes). An undecryptable batch can also reach this block;
                 // for the plain and chunked cases there is no ackSet and numMessages is 1.
-                final int chargedPermits = ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages;
                 increaseAvailablePermits(cnx, chargedPermits);
                 return;
             }
@@ -1619,16 +1735,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
             if (deadLetterPolicy != null && possibleSendToDeadLetterTopicMessages != null) {
                 if (redeliveryCount >= deadLetterPolicy.getMaxRedeliverCount()) {
+                    // The application may release a pooled message before it is sent to the DLQ
                     possibleSendToDeadLetterTopicMessages.put((MessageIdImpl) message.getMessageId(),
-                            Collections.singletonList(message));
+                            Collections.singletonList(message.unpooledCopy()));
                     if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
                         redeliverUnacknowledgedMessages(Collections.singleton(message.getMessageId()));
+                        // The message is not delivered to the application, which would otherwise release it
+                        message.release();
                         // The message is skipped due to reaching the max redelivery count,
                         // so we need to increase the available permits
-                        increaseAvailablePermits(cnx);
+                        increaseAvailablePermits(cnx, chargedPermits);
                         return;
                     }
                 }
+            }
+            if (chargedPermits > 1) {
+                // An undecryptable batch is delivered as one message, so normal processing returns one permit.
+                increaseAvailablePermits(cnx, chargedPermits - 1);
             }
             executeNotifyCallback(message);
         } else {
@@ -1946,9 +2069,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     continue;
                 }
                 if (possibleToDeadLetter != null) {
-                    possibleToDeadLetter.add(message);
+                    // The application may release a pooled message before it is sent to the DLQ
+                    possibleToDeadLetter.add(message.unpooledCopy());
                     // Skip the message which reaches the max redelivery count.
                     if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
+                        message.release();
                         skippedMessages++;
                         continue;
                     }
@@ -1987,6 +2112,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    /**
+     * Whether an entry that is delivered as a single message has to be discarded because it is prior to
+     * {@link #startMessageId}.
+     */
+    boolean isEntryBeforeStart(MessageIdImpl messageId) {
+        // If the topic is non-persistent, we should not ignore any messages.
+        if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorEntryIndex(messageId.getEntryId())) {
+            if (log.isDebugEnabled()) {
+                log.debug("[{}] [{}] Ignoring message from before the startMessageId: {}", subscription,
+                        consumerName, startMessageId);
+            }
+            return true;
+        }
+        return false;
+    }
+
     private boolean isPriorEntryIndex(long idx) {
         return resetIncludeHead ? idx < startMessageId.getEntryId() : idx <= startMessageId.getEntryId();
     }
@@ -2010,7 +2151,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     protected synchronized void messageProcessed(Message<?> msg) {
         ClientCnx currentCnx = cnx();
         ClientCnx msgCnx = ((MessageImpl<?>) msg).getCnx();
-        lastDequeuedMessageId = msg.getMessageId();
+        int encryptedBatchSize = msg.getEncryptionCtx()
+                .filter(ctx -> !(msg.getMessageId() instanceof BatchMessageIdImpl))
+                .flatMap(EncryptionContext::getBatchSize).orElse(0);
+        if (encryptedBatchSize > 1) {
+            // An undecryptable batch is delivered as one message, covering the last index reported by the broker.
+            MessageIdAdv id = (MessageIdAdv) msg.getMessageId();
+            lastDequeuedMessageId = new BatchMessageIdImpl(id.getLedgerId(), id.getEntryId(),
+                    id.getPartitionIndex(), encryptedBatchSize - 1);
+        } else {
+            lastDequeuedMessageId = msg.getMessageId();
+        }
 
         messagesPrefetchedGauge.decrement();
         messagesReceivedCounter.increment();
@@ -2041,8 +2192,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             trackMessage(messageId, 0);
     }
 
+    /**
+     * Never track on a non-persistent topic. The broker stores nothing to replay there, so an ack timeout can
+     * never produce a redelivery, and an ack does not clear the tracker either: the consumer installs
+     * {@link NonPersistentAcknowledgmentGroupingTracker}, whose {@code addAcknowledgment} is a no-op, while the
+     * tracker is only cleared from the persistent one. Tracking would therefore fill up even for an application
+     * that acks everything, and the resulting timeout clears the receive queue, destroying messages for good.
+     */
+    @Override
+    protected boolean isAckTimeoutTrackingEnabled() {
+        return super.isAckTimeoutTrackingEnabled() && topicName.isPersistent();
+    }
+
     protected void trackMessage(MessageId messageId, int redeliveryCount) {
-        if (conf.getAckTimeoutMillis() > 0 && messageId instanceof MessageIdImpl) {
+        if (isAckTimeoutTrackingEnabled() && messageId instanceof MessageIdImpl) {
             MessageId id = MessageIdAdvUtils.discardBatch(messageId);
             if (hasParentConsumer) {
                 //TODO: check parent consumer here
@@ -2066,9 +2229,39 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         increaseAvailablePermits(currentCnx, 1);
     }
 
+    /**
+     * Accumulate permit credit without sending FLOW; return the updated balance.
+     */
+    int addAvailablePermits(int delta) {
+        return AVAILABLE_PERMITS_UPDATER.addAndGet(this, delta);
+    }
+
+    @Override
+    protected void completePendingBatchReceive(CompletableFuture<Messages<T>> future, Messages<T> messages) {
+        flushBatchReceivePermits();
+        super.completePendingBatchReceive(future, messages);
+    }
+
+    private void flushBatchReceivePermits() {
+        if (batchReceiveNeedsPermits(getAvailablePermits())) {
+            synchronized (this) {
+                if (isConnected()) {
+                    flushAvailablePermitsToBroker(cnx());
+                }
+            }
+        }
+    }
+
+    private boolean batchReceiveNeedsPermits(int available) {
+        // A capped queue may not fit a full batch while we hold back permits below the usual threshold.
+        return available > 0 && conf.isAutoScaledReceiverQueueSizeEnabled()
+                && batchReceivePolicy.getMaxNumMessages() > maxReceiverQueueSize - available
+                && !drainingBatch && hasPendingBatchReceive();
+    }
+
     protected void increaseAvailablePermits(ClientCnx currentCnx, int delta) {
-        int available = AVAILABLE_PERMITS_UPDATER.addAndGet(this, delta);
-        while (available >= getCurrentReceiverQueueSize() / 2 && !paused) {
+        int available = addAvailablePermits(delta);
+        while (!paused && (available >= getCurrentReceiverQueueSize() / 2 || batchReceiveNeedsPermits(available))) {
             if (AVAILABLE_PERMITS_UPDATER.compareAndSet(this, available, 0)) {
                 if (log.isDebugEnabled()) {
                     log.debug("[{}] Sending permit-cmd to broker with available permits = {}", topic, available);
@@ -2088,13 +2281,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @Override
     protected void setCurrentReceiverQueueSize(int newSize) {
         checkArgument(newSize > 0, "receiver queue size should larger than 0");
-        int oldSize = CURRENT_RECEIVER_QUEUE_SIZE_UPDATER.getAndSet(this, newSize);
-        int delta = newSize - oldSize;
-        if (log.isDebugEnabled()) {
-            log.debug("[{}][{}] update currentReceiverQueueSize from {} to {}, increaseAvailablePermits by {}",
-                    topic, subscription, oldSize, newSize, delta);
+        synchronized (receiverQueuePermitLock) {
+            int oldSize = CURRENT_RECEIVER_QUEUE_SIZE_UPDATER.getAndSet(this, newSize);
+            int delta = newSize - oldSize;
+            if (log.isDebugEnabled()) {
+                log.debug("[{}][{}] update currentReceiverQueueSize from {} to {}, increaseAvailablePermits by {}",
+                        topic, subscription, oldSize, newSize, delta);
+            }
+            ClientCnx currentCnx = cnx();
+            // Keep resize deltas while an unsubscribe is pending, since failure restores this subscription.
+            if (receiverQueuePermitPhase == ReceiverQueuePermitPhase.INITIALIZED
+                    && currentCnx != null) {
+                increaseAvailablePermits(currentCnx, delta);
+            }
         }
-        increaseAvailablePermits(delta);
     }
 
     @Override
@@ -2102,11 +2302,37 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         paused = true;
     }
 
+    /**
+     * Flushes all available permits to the broker without the half-queue threshold.
+     * Used by {@link #resume()} to eagerly top up the broker's permit window.
+     * The method sends exactly what is owed; it never over-grants.
+     *
+     * @param currentCnx the connection to send permits on
+     */
+    private void flushAvailablePermitsToBroker(ClientCnx currentCnx) {
+        int available = AVAILABLE_PERMITS_UPDATER.get(this);
+        while (available > 0 && !paused) {
+            if (AVAILABLE_PERMITS_UPDATER.compareAndSet(this, available, 0)) {
+                if (log.isDebugEnabled()) {
+                    log.debug("[{}] [{}] Flushing {} available permits to broker", topic, subscription, available);
+                }
+                sendFlowPermitsToBroker(currentCnx, available);
+                break;
+            } else {
+                available = AVAILABLE_PERMITS_UPDATER.get(this);
+            }
+        }
+    }
+
     @Override
-    public void resume() {
+    public synchronized void resume() {
         if (paused) {
             paused = false;
-            increaseAvailablePermits(cnx(), 0);
+            // A new connection can be installed before SUBSCRIBE completes. Its initial permit grant
+            // replaces the old available permits after flushing pending ACKs under this same lock.
+            if (isConnected()) {
+                flushAvailablePermitsToBroker(cnx());
+            }
         }
     }
 
@@ -2158,7 +2384,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private DecryptResult decryptPayloadIfNeeded(MessageIdData messageId, int redeliveryCount,
                                                  MessageMetadata msgMetadata,
-                                                 ByteBuf payload, ClientCnx currentCnx) {
+                                                 ByteBuf payload, ClientCnx currentCnx, long[] ackSet) {
 
         if (msgMetadata.getEncryptionKeysCount() == 0) {
             return DecryptResult.success(payload.retain());
@@ -2166,7 +2392,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         int batchSize = msgMetadata.getNumMessagesInBatch();
         // If KeyReader is not configured throw exception based on config param
         if (conf.getCryptoKeyReader() == null) {
-            return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, true);
+            return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, ackSet, true);
         }
 
 
@@ -2180,11 +2406,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         decryptedData.release();
 
-        return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, false);
+        return handleCryptoFailure(payload, messageId, currentCnx, redeliveryCount, batchSize, ackSet, false);
     }
 
     private DecryptResult handleCryptoFailure(ByteBuf payload, MessageIdData messageId, ClientCnx currentCnx,
-            int redeliveryCount, int batchSize, boolean cryptoReaderNotExist) {
+            int redeliveryCount, int batchSize, long[] ackSet, boolean cryptoReaderNotExist) {
 
         switch (conf.getCryptoFailureAction()) {
         case CONSUME:
@@ -2210,7 +2436,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         topic, subscription, consumerName, messageId.getLedgerId(), messageId.getEntryId(),
                         messageId.getBatchIndex());
             }
-            discardMessage(messageId, currentCnx, ValidationError.DecryptionError, batchSize);
+            int chargedPermits = ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : batchSize;
+            discardMessage(messageId, currentCnx, ValidationError.DecryptionError, chargedPermits);
             return DecryptResult.discard();
         case FAIL:
             if (cryptoReaderNotExist) {
@@ -2225,7 +2452,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         partitionIndex);
             }
             MessageId m = new MessageIdImpl(messageId.getLedgerId(), messageId.getEntryId(), partitionIndex);
-            unAckedMessageTracker.add(m, redeliveryCount);
+            if (isAckTimeoutTrackingEnabled()) {
+                unAckedMessageTracker.add(m, redeliveryCount);
+            }
             return DecryptResult.discard();
         default:
             log.warn("[{}][{}][{}] Invalid crypto failure state found, continue message consumption.", topic,
@@ -2234,8 +2463,48 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    /**
+     * Returns the max uncompressed size of a message payload: the configured value when it is set, otherwise the
+     * lower of the default limit and 50% of the max direct memory. A value less than or equal to 0 means no limit.
+     */
+    @VisibleForTesting
+    static long resolveMaxMessageUncompressedSize(ClientConfigurationData conf, long maxDirectMemory) {
+        if (conf.getMaxMessageUncompressedSize() != null) {
+            return conf.getMaxMessageUncompressedSize();
+        }
+        return Math.min(Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE, maxDirectMemory / 2);
+    }
+
+    /**
+     * Returns the max uncompressed size of a payload assembled from the given number of chunks. Each chunk may be up
+     * to the larger of maxMessageUncompressedSize and the broker's maxMessageSize: a message the broker accepts is not
+     * rejected because the limit is configured below maxMessageSize. A value less than or equal to 0 means no limit.
+     *
+     * @param maxMessageUncompressedSize the resolved limit, see {@link #resolveMaxMessageUncompressedSize}
+     * @param maxMessageSize the max message size the broker sent when the connection was opened
+     * @param numChunks the number of chunks, 1 for a message that isn't chunked
+     */
+    @VisibleForTesting
+    static long effectiveMaxMessageUncompressedSize(long maxMessageUncompressedSize, int maxMessageSize,
+                                                    int numChunks) {
+        if (maxMessageUncompressedSize <= 0) {
+            return maxMessageUncompressedSize;
+        }
+        long maxChunkUncompressedSize = Math.max(maxMessageUncompressedSize, maxMessageSize);
+        return maxChunkUncompressedSize > Long.MAX_VALUE / numChunks
+                ? Long.MAX_VALUE : maxChunkUncompressedSize * numChunks;
+    }
+
+    /**
+     * @param numChunks the number of chunks the payload was assembled from, 1 for a message that isn't chunked; the
+     *                  max uncompressed size applies to each chunk, see {@link #effectiveMaxMessageUncompressedSize}
+     * @param chargedPermits the permits the broker charged for the message, returned when it is discarded or
+     *                       cannot be decompressed
+     * @param redeliveryCount the redelivery count of the message, logged when it cannot be decompressed
+     */
     private ByteBuf uncompressPayloadIfNeeded(MessageIdData messageId, MessageMetadata msgMetadata, ByteBuf payload,
-            ClientCnx currentCnx, boolean checkMaxMessageSize) {
+            ClientCnx currentCnx, boolean checkMaxMessageSize, int numChunks, int chargedPermits,
+            int redeliveryCount) {
         CompressionType compressionType = msgMetadata.getCompression();
         CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(compressionType);
         int uncompressedSize = msgMetadata.getUncompressedSize();
@@ -2247,16 +2516,32 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             discardCorruptedMessage(messageId, currentCnx, ValidationError.UncompressedSizeCorruption);
             return null;
         }
+        long maxUncompressedSize = effectiveMaxMessageUncompressedSize(this.maxMessageUncompressedSize,
+                getConnectionHandler().getMaxMessageSize(), numChunks);
         try {
-            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize);
+            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize, maxUncompressedSize);
             return uncompressedPayload;
         } catch (IOException | RuntimeException e) {
-            // A codec reports a corrupt payload either as an IOException or, like ZLib on a decoded size that differs
-            // from the advertised one, as an unchecked exception. Both mean the message cannot be decoded and must be
-            // discarded the same way rather than escaping the IO thread.
-            log.error("[{}][{}] Failed to decompress message with {} at {}: {}", topic, subscription, compressionType,
-                    messageId, e.getMessage(), e);
-            discardCorruptedMessage(messageId, currentCnx, ValidationError.DecompressionError);
+            // A codec reports a payload it cannot decode, or an uncompressed size above the limit, as an
+            // IOException, and a payload that the Airlift decompressors reject as an unchecked exception. Either
+            // way the message is not delivered to the application and doesn't escape the IO thread. It is neither
+            // acknowledged nor negatively acknowledged: it stays unacknowledged in the subscription, so it isn't
+            // lost, and it isn't redelivered in a loop. It is delivered again when the consumer reconnects or the
+            // unacknowledged messages are redelivered, so it can be received by a consumer with a higher
+            // maxMessageUncompressedSize, or skipped by an operator.
+            if (e instanceof RuntimeException) {
+                log.error("[{}][{}] Failed to decompress message with {} at {} (uncompressedSize={},"
+                                + " maxMessageUncompressedSize={}, redeliveryCount={}), skipping it and leaving it"
+                                + " unacknowledged: {}", topic, subscription, compressionType, messageId,
+                        uncompressedSize, maxUncompressedSize, redeliveryCount, e.getMessage(), e);
+            } else {
+                log.error("[{}][{}] Failed to decompress message with {} at {} (uncompressedSize={},"
+                                + " maxMessageUncompressedSize={}, redeliveryCount={}), skipping it and leaving it"
+                                + " unacknowledged: {}", topic, subscription, compressionType, messageId,
+                        uncompressedSize, maxUncompressedSize, redeliveryCount, e.getMessage());
+            }
+            increaseAvailablePermits(currentCnx, chargedPermits);
+            stats.incrementNumReceiveFailed();
             return null;
         }
     }
@@ -2376,6 +2661,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
 
             // is channel is connected, we should send redeliver command to broker
+            // otherwise, the reconnection sends the new epoch once it has subscribed
             if (cnx != null && isConnected(cnx)) {
                 cnx.ctx().writeAndFlush(Commands.newRedeliverUnacknowledgedMessages(
                         consumerId, CONSUMER_EPOCH.get(this)), cnx.ctx().voidPromise());
@@ -2410,8 +2696,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             int messagesFromQueue = removeExpiredMessagesFromQueue(messageIds);
             Iterables.partition(messageIds, MAX_REDELIVER_UNACKNOWLEDGED).forEach(ids -> {
                 getRedeliveryMessageIdData(ids).thenAccept(messageIdData -> {
-                    if (!messageIdData.isEmpty()) {
-                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, messageIdData);
+                    // A single message can expand into many chunk IDs after a failed DLQ send.
+                    for (List<MessageIdData> batch : Lists.partition(messageIdData, MAX_REDELIVER_UNACKNOWLEDGED)) {
+                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, batch);
                         cnx.ctx().writeAndFlush(cmd, cnx.ctx().voidPromise());
                     }
                 });
@@ -2456,27 +2743,43 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (messageIds == null || messageIds.isEmpty()) {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
-        List<CompletableFuture<MessageIdData>> futures = messageIds.stream().map(originalMessageId -> {
+        List<CompletableFuture<List<MessageIdData>>> futures = messageIds.stream().map(originalMessageId -> {
             final MessageIdAdv messageId = (MessageIdAdv) originalMessageId;
+            // A chunked message id carries the position of its last chunk only. Read the sequence of all chunks
+            // before processPossibleToDLQ, because acknowledging the message removes it from the map even when the
+            // acknowledgement fails. The id may be wrapped (TopicMessageIdImpl), which shares the hash and equality
+            // of the id it wraps.
+            final MessageIdImpl[] chunkMessageIds = unAckedChunkedMessageIdSequenceMap.get(messageId);
             CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
             return future.thenApply(sendToDLQ -> {
-                if (!sendToDLQ) {
-                    return new MessageIdData()
-                            .setPartition(messageId.getPartitionIndex())
-                            .setLedgerId(messageId.getLedgerId())
-                            .setEntryId(messageId.getEntryId());
+                if (sendToDLQ) {
+                    return Collections.<MessageIdData>emptyList();
                 }
-                return null;
+                if (chunkMessageIds == null || chunkMessageIds.length == 0) {
+                    return Collections.singletonList(toRedeliveryMessageIdData(messageId));
+                }
+                return Arrays.stream(chunkMessageIds)
+                        .map(ConsumerImpl::toRedeliveryMessageIdData)
+                        .collect(Collectors.toList());
             });
         }).collect(Collectors.toList());
         return FutureUtil.waitForAll(futures).thenApply(v ->
-                futures.stream().map(CompletableFuture::join).filter(Objects::nonNull).collect(Collectors.toList()));
+                futures.stream().flatMap(f -> f.join().stream()).collect(Collectors.toList()));
+    }
+
+    private static MessageIdData toRedeliveryMessageIdData(MessageIdAdv messageId) {
+        return new MessageIdData()
+                .setPartition(messageId.getPartitionIndex())
+                .setLedgerId(messageId.getLedgerId())
+                .setEntryId(messageId.getEntryId());
     }
 
     private CompletableFuture<Boolean> processPossibleToDLQ(MessageIdAdv messageId) {
+        // The map is always keyed by the entry-level message id, while messageId may still carry a batch index
+        final MessageIdAdv deadLetterMessagesKey = MessageIdAdvUtils.discardBatch(messageId);
         List<MessageImpl<T>> deadLetterMessages = null;
         if (possibleSendToDeadLetterTopicMessages != null) {
-            deadLetterMessages = possibleSendToDeadLetterTopicMessages.get(MessageIdAdvUtils.discardBatch(messageId));
+            deadLetterMessages = possibleSendToDeadLetterTopicMessages.get(deadLetterMessagesKey);
         }
         CompletableFuture<Boolean> result = new CompletableFuture<>();
         if (deadLetterMessages != null) {
@@ -2497,7 +2800,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         copyMessageEventTime(message, typedMessageBuilderNew);
                         typedMessageBuilderNew.sendAsync()
                                 .thenAccept(messageIdInDLQ -> {
-                                    possibleSendToDeadLetterTopicMessages.remove(messageId);
+                                    possibleSendToDeadLetterTopicMessages.remove(deadLetterMessagesKey);
                                     acknowledgeAsync(messageId).whenComplete((v, ex) -> {
                                         if (ex != null) {
                                             log.warn(
@@ -2703,14 +3006,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (seekPosition == null) {
             return CompletableFuture.completedFuture(null);
         }
-        if (seekPosition instanceof MessageId) {
-            return seekAsync((MessageId) seekPosition);
-        } else if (seekPosition.getClass().getTypeName()
-                .equals(Long.class.getTypeName())) {
-            return seekAsync((long) seekPosition);
+        if (!isSupportedSeekPosition(seekPosition)) {
+            return FutureUtil.failedFuture(
+                    new PulsarClientException("Only support seek by messageId or timestamp"));
         }
-        return FutureUtil.failedFuture(
-                new PulsarClientException("Only support seek by messageId or timestamp"));
+        if (seekPosition instanceof MessageIdAdv) {
+            return seekAsync((MessageIdAdv) seekPosition);
+        }
+        return seekAsync(((Long) seekPosition).longValue());
+    }
+
+    static boolean isSupportedSeekPosition(Object position) {
+        return position instanceof MessageIdAdv || position instanceof Long;
     }
 
     private CompletableFuture<Void> seekAsyncInternal(long requestId, ByteBuf seek, MessageId seekId,
@@ -2722,7 +3029,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .setMandatoryStop(0, TimeUnit.MILLISECONDS)
                 .create();
 
-        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
+        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.PENDING)) {
+            seek.release();
             final String message = String.format(
                     "[%s][%s] attempting to seek operation that is already in progress (seek by %s)",
                     topic, subscription, seekBy);
@@ -2739,8 +3047,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                    final Backoff backoff, final AtomicLong remainingTime) {
         ClientCnx cnx = cnx();
         if (isConnected() && cnx != null) {
-            MessageIdAdv originSeekMessageId = seekMessageId;
+            // Set the position before the status: a reconnection that sees the seek as sent subscribes at this
+            // position.
             seekMessageId = (MessageIdAdv) seekId;
+            seekStatus.set(SeekStatus.IN_PROGRESS);
             log.info("[{}][{}] Seeking subscription to {}", topic, subscription, seekBy);
 
             final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
@@ -2754,7 +3064,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 clearIncomingMessages();
                 CompletableFuture<Void> future = null;
                 synchronized (this) {
-                    if (!hasParentConsumer && cnx() == null) {
+                    if (!hasParentConsumer && cnx() == null && !isTerminalState()) {
                         // It's during reconnection, complete the seek future after connection is established
                         seekStatus.set(SeekStatus.COMPLETED);
                     } else {
@@ -2767,7 +3077,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     future.complete(null);
                 }
             }).exceptionally(e -> {
-                seekMessageId = originSeekMessageId;
                 hasSoughtByTimestamp = originalHasSoughtByTimestamp;
                 log.error("[{}][{}] Failed to reset subscription: {}", topic, subscription, e.getCause().getMessage());
 
@@ -2780,6 +3089,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         } else {
             long nextDelay = Math.min(backoff.next(), remainingTime.get());
             if (nextDelay <= 0) {
+                seek.release();
                 failSeek(
                         new PulsarClientException.TimeoutException(
                                 String.format("The subscription %s of the topic %s could not seek "
@@ -2787,20 +3097,37 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 return;
             }
 
-            ((ScheduledExecutorService) client.getScheduledExecutorProvider().getExecutor()).schedule(() -> {
-                log.warn("[{}] [{}] Could not get connection while seek -- Will try again in {} ms",
-                        topic, getHandlerName(), nextDelay);
-                remainingTime.addAndGet(-nextDelay);
-                seekAsyncInternal(requestId, seek, seekId, seekTimestamp, seekBy, backoff, remainingTime);
-            }, nextDelay, TimeUnit.MILLISECONDS);
+            try {
+                ((ScheduledExecutorService) client.getScheduledExecutorProvider().getExecutor()).schedule(() -> {
+                    log.warn("[{}] [{}] Could not get connection while seek -- Will try again in {} ms",
+                            topic, getHandlerName(), nextDelay);
+                    remainingTime.addAndGet(-nextDelay);
+                    seekAsyncInternal(requestId, seek, seekId, seekTimestamp, seekBy, backoff, remainingTime);
+                }, nextDelay, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                seek.release();
+                failSeek(new PulsarClientException(
+                        String.format("Seek retry for subscription %s of topic %s was rejected",
+                                subscription, topicName.toString()), e));
+            }
         }
     }
 
     private void failSeek(Throwable throwable) {
         CompletableFuture<Void> seekFuture = this.seekFuture;
-        if (seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
+        if (seekStatus.compareAndSet(SeekStatus.PENDING, SeekStatus.NOT_STARTED)
+                || seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
             seekFuture.completeExceptionally(throwable);
         }
+    }
+
+    /**
+     * Whether the broker may have moved the subscription to {@link #seekMessageId}. Until the seek is sent, the
+     * consumer is still at its previous position.
+     */
+    private boolean isSeekSent() {
+        SeekStatus status = seekStatus.get();
+        return status == SeekStatus.IN_PROGRESS || status == SeekStatus.COMPLETED;
     }
 
     @Override
@@ -3121,13 +3448,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private int removeExpiredMessagesFromQueue(Set<MessageId> messageIds) {
+        if (!topicName.isPersistent() || incomingMessages.isEmpty()) {
+            return 0;
+        }
+        Set<EntryKey> redeliveredEntries = Sets.newHashSetWithExpectedSize(messageIds.size());
+        for (MessageId messageId : messageIds) {
+            redeliveredEntries.add(EntryKey.of(messageId));
+        }
         int messagesFromQueue = 0;
         Message<T> message;
         while (true) {
-            message = incomingMessages.pollIf(msg -> {
-                MessageId idPolled = NegativeAcksTracker.discardBatchAndPartitionIndex(msg.getMessageId());
-                return messageIds.contains(idPolled);
-            });
+            message = incomingMessages.pollIf(msg -> redeliveredEntries.contains(EntryKey.of(msg.getMessageId())));
             if (message == null) {
                 break;
             }
@@ -3135,6 +3466,38 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             messagesFromQueue++;
         }
         return messagesFromQueue;
+    }
+
+    private static final class EntryKey {
+        private final long ledgerId;
+        private final long entryId;
+
+        private EntryKey(long ledgerId, long entryId) {
+            this.ledgerId = ledgerId;
+            this.entryId = entryId;
+        }
+
+        static EntryKey of(MessageId messageId) {
+            MessageIdAdv id = (MessageIdAdv) messageId;
+            return new EntryKey(id.getLedgerId(), id.getEntryId());
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof EntryKey)) {
+                return false;
+            }
+            EntryKey other = (EntryKey) o;
+            return ledgerId == other.ledgerId && entryId == other.entryId;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(ledgerId, entryId);
+        }
     }
 
     @Override
@@ -3192,7 +3555,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     void setClientCnx(ClientCnx clientCnx) {
         if (clientCnx != null) {
-            this.connectionHandler.setClientCnx(clientCnx);
+            // Starts a new connection attempt, see ConnectionHandler#isSupersededAttempt
+            this.connectionHandler.switchClientCnx(clientCnx);
             clientCnx.registerConsumer(consumerId, this);
             if (conf.isAckReceiptEnabled()
                     && !Commands.peerSupportsAckReceipt(clientCnx.getRemoteEndpointProtocolVersion())) {
@@ -3480,9 +3844,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     messageIdData.addAckSet(x);
                 }
                 bitSetRecyclable.recycle();
+                messageIdDataList.add(messageIdData);
+            } else {
+                final MessageIdImpl[] chunkMsgIds = this.unAckedChunkedMessageIdSequenceMap.remove(messageIdAdv);
+                // cumulative ack chunk by the last messageId
+                if (chunkMsgIds == null || ackType == AckType.Cumulative) {
+                    messageIdDataList.add(messageIdData);
+                } else {
+                    for (MessageIdImpl chunkMsgId : chunkMsgIds) {
+                        if (chunkMsgId != null) {
+                            messageIdDataList.add(new MessageIdData()
+                                    .setLedgerId(chunkMsgId.getLedgerId())
+                                    .setEntryId(chunkMsgId.getEntryId()));
+                        }
+                    }
+                }
             }
 
-            messageIdDataList.add(messageIdData);
             if (ackType == AckType.Cumulative) {
                 unAckedMessageTracker.removeMessagesTill(messageId);
             } else {
@@ -3515,7 +3893,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @VisibleForTesting
     enum SeekStatus {
         NOT_STARTED,
+        // Waiting for a connection, the seek command has not been sent
+        PENDING,
+        // The seek command has been sent
         IN_PROGRESS,
+        // The seek succeeded while the consumer was disconnected
         COMPLETED
     }
 

@@ -207,6 +207,12 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
             assertTrue(replicatorStats.getMsgThroughputIn() > 0);
             assertNotNull(replicatorStats.getInboundConnection());
             assertNotNull(replicatorStats.getInboundConnectedSince());
+            assertNull(replicatorStats.getReplicatorState());
+            ReplicatorStats outbound = admin1.topics().getStats(topic).getReplication().get(cluster2);
+            assertEquals(outbound.getReplicatorState(), "STARTED");
+            assertEquals(outbound.getProducerState(), "READY");
+            assertNotNull(outbound.getLastReplicationSucceededAt());
+            assertTrue(outbound.getReplicatorHealth().healthy());
             // The connected attribute means out-bound connection so far.
             assertFalse(replicatorStats.isConnected());
         });
@@ -774,6 +780,23 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
         waitReplicatorStopped(topicName, false);
         admin1.topics().delete(topicName);
         admin2.topics().delete(topicName);
+    }
+
+    @Test
+    public void testNonPersistentPolicyUpdateCompletesAfterReplicatorRemoval() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("non-persistent://" + replicatedNamespace + "/tp_");
+        @Cleanup
+        Producer<byte[]> producer = client1.newProducer().topic(topicName).create();
+        if (config1.isDefaultTopicTypePartitioned()) {
+            topicName = TopicName.get(topicName).getPartition(0).toString();
+        }
+        waitReplicatorStarted(topicName);
+        Topic topic = broker1.getTopicReference(topicName).orElseThrow();
+        var policies = admin1.namespaces().getPolicies(replicatedNamespace);
+        assertTrue(policies.replication_clusters.remove(cluster2));
+
+        topic.onPoliciesUpdate(policies).get(10, TimeUnit.SECONDS);
+        assertFalse(topic.getReplicators().containsKey(cluster2));
     }
 
     /**

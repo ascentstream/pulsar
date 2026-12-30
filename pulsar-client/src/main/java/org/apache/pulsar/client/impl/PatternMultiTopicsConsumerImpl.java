@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -41,6 +42,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.client.util.ExecutorProvider.CleanupTask;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace.Mode;
 import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
 import org.apache.pulsar.common.lookup.GetTopicsResult;
@@ -68,6 +70,7 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
 
     private PatternConsumerUpdateQueue updateTaskQueue;
     private volatile boolean closed = false;
+    private CompletableFuture<Void> closeFuture;
 
     /***
      * @param topicsPattern The regexp for the topic name(not contains partition suffix).
@@ -91,9 +94,16 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
             subscribeFuture.whenComplete((__, exception) -> {
                 if (!closed && exception == null) {
                     long watcherId = client.newTopicListWatcherId();
-                    topicListWatcher = new TopicListWatcher(updateTaskQueue, client, topicsPattern, watcherId,
-                            namespaceName, this::getLocalStateTopicsHash, watcherFuture,
+                    TopicListWatcher newWatcher = new TopicListWatcher(updateTaskQueue, client, topicsPattern,
+                            watcherId, namespaceName, this::getLocalStateTopicsHash, watcherFuture,
                             this::getNextRecheckPatternEpoch);
+                    topicListWatcher = newWatcher;
+                    if (closed) {
+                        // closeAsync() may have read the field before the assignment above and missed this
+                        // watcher; it sets closed before reading the field, so one of the two sees the other.
+                        // Closing a watcher twice is harmless.
+                        newWatcher.closeAsync();
+                    }
                     watcherFuture.whenComplete((watcher, ex) -> {
                         if (closed) {
                             log.warn("Pattern consumer [{}] was closed while creating topic list watcher",
@@ -476,21 +486,58 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
         }
     }
 
-    @Override
-    @SuppressFBWarnings
-    public CompletableFuture<Void> closeAsync() {
-        closed = true;
-        Timeout timeout = recheckPatternTimeout;
-        if (timeout != null) {
-            timeout.cancel();
-            recheckPatternTimeout = null;
+    /**
+     * Stops the discovery of topics: cancels the recheck timer, closes the {@link TopicListWatcher} and cancels the
+     * update queue, waiting for the task that is running. It does not close the child consumers.
+     */
+    private CompletableFuture<Void> stopTopicDiscovery() {
+        synchronized (this) {
+            closed = true;
+            Timeout timeout = recheckPatternTimeout;
+            if (timeout != null) {
+                timeout.cancel();
+                recheckPatternTimeout = null;
+            }
         }
         CompletableFuture<Void> topicListWatcherCloseFuture =
                 Optional.ofNullable(topicListWatcher).map(TopicListWatcher::closeAsync)
                         .orElse(CompletableFuture.completedFuture(null)).exceptionally(t -> null);
         CompletableFuture<Void> runningTaskCancelFuture = updateTaskQueue.cancelAllAndWaitForTheRunningTask();
         return FutureUtil.waitForAll(Lists.newArrayList(topicListWatcherCloseFuture, runningTaskCancelFuture))
-                .exceptionally(t -> null).thenCompose(__ -> super.closeAsync());
+                .exceptionally(t -> null);
+    }
+
+    @Override
+    public CompletableFuture<Void> unsubscribeAsync(boolean force) {
+        State state = getState();
+        if (state == State.Closing || state == State.Closed) {
+            return super.unsubscribeAsync(force);
+        }
+        // Like closeAsync(), stop the discovery of topics first: otherwise the recheck timer, the watcher and the
+        // update queue keep running after the unsubscribe and may subscribe new topics to an unsubscribed consumer.
+        return stopTopicDiscovery().thenCompose(__ -> super.unsubscribeAsync(force));
+    }
+
+    @Override
+    @SuppressFBWarnings
+    public CompletableFuture<Void> closeAsync() {
+        CompletableFuture<Void> result;
+        synchronized (this) {
+            if (closeFuture != null) {
+                return closeFuture;
+            }
+            closeFuture = new CompletableFuture<>();
+            result = closeFuture;
+        }
+        FutureUtil.supplySafely(() -> stopTopicDiscovery()
+                .thenCompose(__ -> super.closeAsync())).whenComplete((ignored, error) -> {
+            if (error == null) {
+                result.complete(null);
+            } else {
+                result.completeExceptionally(error);
+            }
+        });
+        return result;
     }
 
     @VisibleForTesting
@@ -515,7 +562,50 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
     protected void handleSubscribeOneTopicError(String topicName,
                                                 Throwable error,
                                                 CompletableFuture<Void> subscribeFuture) {
-        subscribeFuture.completeExceptionally(error);
+        if (closed) {
+            subscribeFuture.completeExceptionally(error);
+            return;
+        }
+        String baseTopic = TopicName.get(topicName).getPartitionedTopicName();
+        List<ConsumerImpl<T>> failedChildren = new ArrayList<>();
+        for (ConsumerImpl<T> child : consumers.values()) {
+            if (TopicName.get(child.getTopic()).getPartitionedTopicName().equals(baseTopic)
+                    && child.subscribeFuture().isCompletedExceptionally()) {
+                failedChildren.add(child);
+            }
+        }
+        // The initial future can fail before ConsumerImpl sets its terminal state. Defer close outside that
+        // completion callback, and do not remove healthy children or children reconnecting after a successful start.
+        // A user listener may synchronously close the parent while this update is pending. Cleanup must not queue
+        // behind that listener, since parent close waits for the update to complete.
+        try {
+            internalPinnedExecutor.execute((CleanupTask) () -> {
+                List<CompletableFuture<?>> closing = new ArrayList<>();
+                for (ConsumerImpl<T> child : failedChildren) {
+                    closing.add(FutureUtil.supplySafely(child::closeAsync).handle((ignored, closeError) -> {
+                        if (consumers.remove(child.getTopic(), child)) {
+                            allTopicPartitionsNumber.decrementAndGet();
+                        }
+                        if (closeError != null) {
+                            log.warn("Pattern consumer [{}] failed to close failed initial child subscription {}",
+                                    getSubscription(), child.getTopic(), closeError);
+                        }
+                        return null;
+                    }));
+                }
+                FutureUtil.waitForAll(closing).whenComplete((ignored, closeError) -> {
+                    if (consumers.keySet().stream().noneMatch(name ->
+                            TopicName.get(name).getPartitionedTopicName().equals(baseTopic))) {
+                        partitionedTopics.remove(baseTopic);
+                    }
+                    // Complete only after cleanup, so the queued recheck sees the missing children.
+                    subscribeFuture.completeExceptionally(error);
+                });
+            });
+        } catch (RejectedExecutionException rejected) {
+            // Client shutdown owns the remaining children; do not leave close waiting on this update.
+            subscribeFuture.completeExceptionally(error);
+        }
     }
 
     private static final Logger log = LoggerFactory.getLogger(PatternMultiTopicsConsumerImpl.class);

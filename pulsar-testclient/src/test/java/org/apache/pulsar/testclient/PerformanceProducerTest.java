@@ -42,8 +42,8 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
-import org.testng.annotations.AfterMethod;
-import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.AfterClass;
+import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 @Slf4j
@@ -54,7 +54,8 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
     private final String testTopic = "persistent://" + myNamespace + "/test-";
     private final AtomicInteger lastExitCode = new AtomicInteger(0);
 
-    @BeforeMethod
+    // The tests share a broker: each one uses topics of its own
+    @BeforeClass
     @Override
     protected void setup() throws Exception {
         super.internalSetup();
@@ -71,7 +72,7 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
         admin.namespaces().createNamespace(myNamespace, Sets.newHashSet("test"));
     }
 
-    @AfterMethod(alwaysRun = true)
+    @AfterClass(alwaysRun = true)
     @Override
     protected void cleanup() throws Exception {
         super.internalCleanup();
@@ -119,9 +120,7 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
         consumer1.close();
         consumer2.close();
         thread.interrupt();
-        while (thread.isAlive()) {
-            Thread.sleep(1000);
-        }
+        thread.join();
 
         //use msg key generator,so every consumer can get msg
         String newArgString = "%s -r 10 -u %s -m 500 -mk autoIncrement";
@@ -158,6 +157,7 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
                 });
 
         thread2.interrupt();
+        thread2.join();
         newConsumer1.close();
         newConsumer2.close();
     }
@@ -240,7 +240,7 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
     }
 
     /**
-     * pulsar-perf runs with the client memory limit disabled unless {@code --memory-limit} is given, so
+     * When pulsar-perf runs with the client memory limit disabled using {@code --memory-limit 0},
      * the producer's only backpressure is its pending-message queue. Leaving the options unset has to
      * leave the client's own defaults in place; passing their unset value of 0 through would read as an
      * explicit "no message-count limit" and leave the producer unbounded, which is what exhausts direct
@@ -249,6 +249,7 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
     @Test(timeOut = 20000)
     public void testPendingMessageLimitsAreLeftToTheClientWhenUnset() throws Exception {
         PerformanceProducer producer = new PerformanceProducer();
+        producer.memoryLimit = 0;
         producer.topics = List.of(testTopic + UUID.randomUUID());
         producer.serviceURL = pulsar.getBrokerServiceUrl();
 

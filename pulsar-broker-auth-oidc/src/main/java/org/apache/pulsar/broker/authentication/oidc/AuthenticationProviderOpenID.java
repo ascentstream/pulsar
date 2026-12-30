@@ -47,6 +47,7 @@ import java.net.SocketAddress;
 import java.security.PublicKey;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
+import java.time.DateTimeException;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -56,11 +57,13 @@ import okhttp3.OkHttpClient;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
-import org.apache.pulsar.broker.authentication.AuthenticationProvider;
 import org.apache.pulsar.broker.authentication.AuthenticationProviderToken;
 import org.apache.pulsar.broker.authentication.AuthenticationState;
+import org.apache.pulsar.broker.authentication.TokenAuthenticationProvider;
 import org.apache.pulsar.broker.authentication.metrics.AuthenticationMetrics;
+import org.apache.pulsar.broker.authentication.utils.AuthTokenUtils;
 import org.apache.pulsar.common.api.AuthData;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.asynchttpclient.AsyncHttpClient;
 import org.asynchttpclient.AsyncHttpClientConfig;
 import org.asynchttpclient.DefaultAsyncHttpClient;
@@ -69,7 +72,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * An {@link AuthenticationProvider} implementation that supports the usage of a JSON Web Token (JWT)
+ * A {@link TokenAuthenticationProvider} implementation that supports the usage of a JSON Web Token (JWT)
  * for client authentication. This implementation retrieves the PublicKey from the JWT issuer (assuming the
  * issuer is in the configured allowed list) and then uses that Public Key to verify the validity of the JWT's
  * signature.
@@ -85,11 +88,10 @@ import org.slf4j.LoggerFactory;
  * Supported algorithms are: RS256, RS384, RS512, ES256, ES384, ES512 where the naming conventions follow
  * this RFC: https://datatracker.ietf.org/doc/html/rfc7518#section-3.1.
  */
-public class AuthenticationProviderOpenID implements AuthenticationProvider {
+public class AuthenticationProviderOpenID implements TokenAuthenticationProvider {
     private static final Logger log = LoggerFactory.getLogger(AuthenticationProviderOpenID.class);
 
     // Must match the value used by the OAuth2 Client Plugin.
-    private static final String AUTH_METHOD_NAME = "token";
 
     // This is backed by an ObjectMapper, which is thread safe. It is an optimization
     // to share this for decoding JWTs for all connections to this broker.
@@ -204,6 +206,13 @@ public class AuthenticationProviderOpenID implements AuthenticationProvider {
         authenticationMetrics.recordFailure(errorCode);
     }
 
+    @Override
+    public CompletableFuture<Set<String>> authenticateRolesAsync(AuthenticationDataSource authData, String roleClaim) {
+        return FutureUtil.supplySafely(() -> authenticateTokenAsync(authData)
+                .thenApply(jwt -> AuthTokenUtils.rolesFromClaim(
+                        jwt.getClaim(roleClaim).as(Object.class))));
+    }
+
     /**
      * Authenticate the parameterized {@link AuthenticationDataSource} by verifying the issuer is an allowed issuer,
      * then retrieving the JWKS URI from the issuer, then retrieving the Public key from the JWKS URI, and finally
@@ -230,7 +239,8 @@ public class AuthenticationProviderOpenID implements AuthenticationProvider {
             incrementFailureMetric(AuthenticationExceptionCode.ERROR_DECODING_JWT);
             return CompletableFuture.failedFuture(e);
         }
-        return authenticateToken(token)
+        // Unexpected runtime exceptions must fail the returned future instead of escaping to the caller
+        return FutureUtil.supplySafely(() -> authenticateToken(token))
                 .whenComplete((jwt, e) -> {
                     if (jwt != null) {
                         authenticationMetrics.recordSuccess();
@@ -291,7 +301,7 @@ public class AuthenticationProviderOpenID implements AuthenticationProvider {
         }
         try {
             return jwtLibrary.decodeJwt(token);
-        } catch (JWTDecodeException e) {
+        } catch (JWTDecodeException | DateTimeException e) {
             incrementFailureMetric(AuthenticationExceptionCode.ERROR_DECODING_JWT);
             throw new AuthenticationException("Unable to decode JWT: " + e.getMessage());
         }
@@ -467,7 +477,7 @@ public class AuthenticationProviderOpenID implements AuthenticationProvider {
         } catch (AlgorithmMismatchException e) {
             incrementFailureMetric(AuthenticationExceptionCode.ALGORITHM_MISMATCH);
             throw new AuthenticationException("JWT algorithm does not match Public Key algorithm: " + e.getMessage());
-        } catch (JWTDecodeException e) {
+        } catch (JWTDecodeException | DateTimeException e) {
             incrementFailureMetric(AuthenticationExceptionCode.ERROR_DECODING_JWT);
             throw new AuthenticationException("Error while decoding JWT: " + e.getMessage());
         } catch (JWTVerificationException | IllegalArgumentException e) {

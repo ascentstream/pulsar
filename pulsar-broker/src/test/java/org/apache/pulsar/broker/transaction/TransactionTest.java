@@ -601,7 +601,11 @@ public class TransactionTest extends TransactionTestBase {
 
     @Test
     public void testTakeSnapshotBeforeBuildTxnProducer() throws Exception {
-        String topic = "persistent://" + NAMESPACE1 + "/testSnapShot";
+        // A namespace keeps the snapshots of all its topics in one system topic, and the topics that other methods
+        // leave loaded in NAMESPACE1 keep taking periodic snapshots into it: read a namespace with only this topic.
+        String namespace = TENANT + "/testTakeSnapshotBeforeBuildTxnProducer";
+        admin.namespaces().createNamespace(namespace);
+        String topic = "persistent://" + namespace + "/testSnapShot";
         admin.topics().createNonPartitionedTopic(topic);
         PersistentTopic persistentTopic = (PersistentTopic) getPulsarServiceList().get(0)
                 .getBrokerService().getTopic(topic, false)
@@ -610,7 +614,7 @@ public class TransactionTest extends TransactionTestBase {
         ReaderBuilder<TransactionBufferSnapshot> readerBuilder = pulsarClient
                 .newReader(Schema.AVRO(TransactionBufferSnapshot.class))
                 .startMessageId(MessageId.latest)
-                .topic(NAMESPACE1 + "/" + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT);
+                .topic(namespace + "/" + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT);
         Reader<TransactionBufferSnapshot> reader = readerBuilder.create();
 
         long waitSnapShotTime = getPulsarServiceList().get(0).getConfiguration()
@@ -827,12 +831,6 @@ public class TransactionTest extends TransactionTestBase {
         ManagedCursorContainer managedCursors = (ManagedCursorContainer) field.get(persistentTopic.getManagedLedger());
         managedCursors.removeCursor("transaction-buffer-sub");
         managedCursors.add(managedCursor, managedCursor.getMarkDeletedPosition());
-
-        doAnswer(invocation -> {
-            AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(1);
-            callback.readEntriesFailed(new ManagedLedgerException.ManagedLedgerFencedException(), null);
-            return null;
-        }).when(managedCursor).asyncReadEntries(anyInt(), any(), any(), any());
 
         TransactionBuffer buffer2 = new TopicTransactionBuffer(persistentTopic);
         Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() ->
@@ -1732,8 +1730,10 @@ public class TransactionTest extends TransactionTestBase {
         // test error
         transaction = pulsarClient.newTransaction().withTransactionTimeout(1, TimeUnit.SECONDS)
                 .build().get();
+        // Wait for the broker to end the txn, so the client's commit fails with TransactionNotFound
+        // instead of racing the broker's commit as a concurrent duplicate, which can succeed.
         pulsarServiceList.get(0).getTransactionMetadataStoreService()
-                .endTransaction(transaction.getTxnID(), 0, false);
+                .endTransaction(transaction.getTxnID(), 0, false).get();
         transaction.commit();
         Transaction errorTxn = transaction;
         Awaitility.await().until(() -> errorTxn.getState() == Transaction.State.ERROR);

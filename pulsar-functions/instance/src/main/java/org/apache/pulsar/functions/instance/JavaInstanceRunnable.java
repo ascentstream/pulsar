@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -96,6 +97,7 @@ import org.apache.pulsar.functions.sink.PulsarSinkConfig;
 import org.apache.pulsar.functions.sink.PulsarSinkDisable;
 import org.apache.pulsar.functions.source.MultiConsumerPulsarSource;
 import org.apache.pulsar.functions.source.MultiConsumerPulsarSourceConfig;
+import org.apache.pulsar.functions.source.PulsarRecord;
 import org.apache.pulsar.functions.source.PulsarSource;
 import org.apache.pulsar.functions.source.PulsarSourceConfig;
 import org.apache.pulsar.functions.source.SingleConsumerPulsarSource;
@@ -133,6 +135,11 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
     private JavaInstance javaInstance;
     @Getter
     private volatile Throwable deathException;
+
+    // set by requestStop(): the instance thread exits before its next read
+    private volatile boolean stopRequested;
+    // held by requestStop() while it sets stopRequested and interrupts the instance thread
+    private final Object stopLock = new Object();
 
     // function stats
     private ComponentStatsManager stats;
@@ -316,8 +323,10 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
             Consumer<Throwable> asyncErrorHandler = throwable -> currentThread.interrupt();
             AsyncResultConsumer asyncResultConsumer = this::handleResult;
 
-            while (true) {
+            Semaphore pending = new Semaphore(instanceConfig.getMaxPendingAsyncRequests());
+            while (!stopRequested) {
                 currentRecord = readInput();
+                acquirePendingPermit(currentRecord, pending);
 
                 // increment number of records received from source
                 stats.incrTotalReceived();
@@ -383,9 +392,13 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
             if (stats != null) {
                 stats.incrSysExceptions(deathException);
             }
-            // clear possible thread interrupted state so that closing can be handled gracefully
-            Thread.interrupted();
         } finally {
+            // clear possible thread interrupted state so that closing can be handled gracefully. The loop also ends
+            // on a stop request without consuming the stop's interrupt; the lock waits until requestStop() has
+            // delivered it, so that it can't arrive after this point
+            synchronized (stopLock) {
+                Thread.interrupted();
+            }
             log.info("Closing instance");
             close();
         }
@@ -522,6 +535,15 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
         return new OutputRecordSinkRecord(srcRecord, record, decoded, finalSchema);
     }
 
+    @VisibleForTesting
+    static void acquirePendingPermit(Record<?> record, Semaphore pending) throws InterruptedException {
+        // Filtered results also wait for earlier records, even when there is no output producer.
+        if (record instanceof PulsarRecord<?> input && input.getCompletion() != null) {
+            pending.acquire();
+            input.getCompletion().whenComplete((ignored, error) -> pending.release());
+        }
+    }
+
     private Record readInput() throws Exception {
         Record record;
         if (componentType == org.apache.pulsar.functions.proto.Function.FunctionDetails.ComponentType.SOURCE) {
@@ -546,6 +568,21 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
             throw new IllegalArgumentException("The value in the record returned by the source cannot be null");
         }
         return record;
+    }
+
+    /**
+     * Tells the instance thread to stop: it exits before reading the next record, and the interrupt wakes it from a
+     * blocking call. The interrupt alone is not enough: code that runs on the thread can clear it (Netty's
+     * {@code HashedWheelTimer.start()} swallows it when the setup schedules the client's first timeout), and the
+     * thread would then block in the source's read until the caller gives up waiting.
+     *
+     * @param instanceThread the thread that runs this instance
+     */
+    public void requestStop(Thread instanceThread) {
+        synchronized (stopLock) {
+            stopRequested = true;
+            instanceThread.interrupt();
+        }
     }
 
     /**
@@ -824,6 +861,8 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
                 pulsarSourceConfig = multiConsumerPulsarSourceConfig;
             }
 
+            // External connectors may cumulatively acknowledge only the last record of a batch.
+            pulsarSourceConfig.setOrderFunctionResults(sink instanceof PulsarSink || sink instanceof PulsarSinkDisable);
             pulsarSourceConfig.setSubscriptionName(
                     StringUtils.isNotBlank(sourceSpec.getSubscriptionName()) ? sourceSpec.getSubscriptionName()
                             : InstanceUtils.getDefaultSubscriptionName(instanceConfig.getFunctionDetails()));

@@ -49,7 +49,7 @@ RUN for SUBDIRECTORY in conf data download logs instances/deps packages-storage;
      done
 
 RUN chmod -R g+rx /pulsar/bin
-RUN chmod -R o+rx /pulsar
+RUN chmod -R go+rX /pulsar
 
 # Enable snappy-java to use system lib
 RUN echo 'OPTS="$OPTS -Dorg.xerial.snappy.use.systemlib=true"' >> /pulsar/conf/bkenv.sh
@@ -110,9 +110,9 @@ RUN apk upgrade --no-cache
 # pulsar-functions/instance/src/main/python/README.md for more details.
 ARG PULSAR_CLIENT_PYTHON_VERSION
 RUN pip3 install --break-system-packages --no-cache-dir \
-    --only-binary \
-    grpcio==1.78.0 \
-    protobuf==6.33.6 \
+    --only-binary=grpcio \
+    grpcio==1.86.1 \
+    protobuf==7.37.0 \
     pulsar-client[all]==${PULSAR_CLIENT_PYTHON_VERSION} \
     kazoo
 

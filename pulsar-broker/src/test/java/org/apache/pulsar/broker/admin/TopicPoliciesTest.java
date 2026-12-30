@@ -147,6 +147,7 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
     @BeforeClass(alwaysRun = true)
     @Override
     protected void setup() throws Exception {
+        conf.setEnableShadowTopics(true);
         this.conf.setDefaultNumberOfNamespaceBundles(1);
         this.conf.setForceDeleteNamespaceAllowed(true);
         super.internalSetup();
@@ -291,6 +292,27 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
         //later broadcast.
         AbstractTopic loaded = (AbstractTopic) pulsar.getBrokerService().getTopic(topic, true).get().get();
         assertEquals(loaded.getHierarchyTopicPolicies().getMaxSubscriptionsPerTopic().get(), Integer.valueOf(10));
+    }
+
+    @Test
+    public void testTopicPolicyValidationDoesNotListNamespaceTopics() throws Exception {
+        TopicName topicName = TopicName.get(
+                TopicDomain.persistent.value(),
+                NamespaceName.get(myNamespace),
+                "test-direct-existence-check-" + UUID.randomUUID());
+        admin.topics().createNonPartitionedTopic(topicName.toString());
+
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        CompletableFuture<List<String>> unexpectedNamespaceScan = FutureUtil.failedFuture(
+                new AssertionError("Topic policy validation must not list all topics in the namespace"));
+        Mockito.doReturn(unexpectedNamespaceScan).when(namespaceService)
+                .getListOfTopics(Mockito.eq(topicName.getNamespaceObject()), Mockito.any());
+        try {
+            assertNull(admin.topicPolicies().getRetention(topicName.toString()));
+        } finally {
+            Mockito.doCallRealMethod().when(namespaceService)
+                    .getListOfTopics(Mockito.eq(topicName.getNamespaceObject()), Mockito.any());
+        }
     }
 
     @Test
@@ -882,6 +904,9 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
                 .getBacklogQuotaMap(topic).isEmpty()));
         Map<BacklogQuota.BacklogQuotaType, BacklogQuota> topicQuotaMap = new HashMap<>();
         topicQuotaMap.put(BacklogQuota.BacklogQuotaType.destination_storage, topicQuota);
+        // The quota type the topic does not set still comes from the namespace.
+        topicQuotaMap.put(BacklogQuota.BacklogQuotaType.message_age,
+                namespaceQuotaMap.get(BacklogQuota.BacklogQuotaType.message_age));
         assertEquals(admin.topicPolicies().getBacklogQuotaMap(topic, true), topicQuotaMap);
 
         admin.namespaces().removeBacklogQuota(myNamespace);
@@ -889,8 +914,50 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
         Awaitility.await().untilAsserted(() -> assertTrue(admin.namespaces().getBacklogQuotaMap(myNamespace)
                 .get(BacklogQuota.BacklogQuotaType.destination_storage) == null));
         Awaitility.await().untilAsserted(() -> assertTrue(admin.topicPolicies().getBacklogQuotaMap(topic).isEmpty()));
-        assertTrue(admin.topicPolicies().getBacklogQuotaMap(topic, true)
-                .get(BacklogQuota.BacklogQuotaType.destination_storage) == null);
+        // Nothing sets the quota type any more, so the applied read falls back to the broker default.
+        assertEquals(admin.topicPolicies().getBacklogQuotaMap(topic, true)
+                .get(BacklogQuota.BacklogQuotaType.destination_storage),
+                brokerQuotaMap.get(BacklogQuota.BacklogQuotaType.destination_storage));
+    }
+
+    @Test(timeOut = 30000)
+    public void testAppliedBacklogQuotaKeepsNamespaceQuotaTypesWhenTopicSetsAnotherType() throws Exception {
+        final String topic = testTopic + UUID.randomUUID();
+        pulsarClient.newProducer().topic(topic).create().close();
+
+        // Set the message_age quota on the namespace only.
+        BacklogQuota namespaceQuota = BacklogQuota.builder()
+                .limitTime(30)
+                .retentionPolicy(BacklogQuota.RetentionPolicy.producer_exception)
+                .build();
+        admin.namespaces().setBacklogQuota(myNamespace, namespaceQuota,
+                BacklogQuota.BacklogQuotaType.message_age);
+        Awaitility.await().untilAsserted(() -> assertFalse(admin.namespaces()
+                .getBacklogQuotaMap(myNamespace).isEmpty()));
+
+        // Set the destination_storage quota on the topic only.
+        BacklogQuota topicQuota = BacklogQuota.builder()
+                .limitSize(40 * 1024)
+                .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction)
+                .build();
+        admin.topicPolicies().setBacklogQuota(topic, topicQuota,
+                BacklogQuota.BacklogQuotaType.destination_storage);
+        Awaitility.await().untilAsserted(() -> assertFalse(admin.topicPolicies()
+                .getBacklogQuotaMap(topic).isEmpty()));
+
+        // The applied read must return the quotas the broker enforces per type: the topic value for
+        // destination_storage and the namespace value for message_age. The broker resolves each quota
+        // type independently (AbstractTopic.updateTopicPolicy and
+        // AbstractTopic.updateTopicPolicyByNamespacePolicy feed one PolicyHierarchyValue per type), so
+        // the applied read must not drop the namespace quota type just because the topic sets another
+        // quota type.
+        Map<BacklogQuota.BacklogQuotaType, BacklogQuota> expectedAppliedMap = new HashMap<>();
+        expectedAppliedMap.put(BacklogQuota.BacklogQuotaType.destination_storage, topicQuota);
+        expectedAppliedMap.put(BacklogQuota.BacklogQuotaType.message_age, namespaceQuota);
+        assertEquals(admin.topicPolicies().getBacklogQuotaMap(topic, true), expectedAppliedMap);
+
+        admin.namespaces().removeBacklogQuota(myNamespace, BacklogQuota.BacklogQuotaType.message_age);
+        admin.topicPolicies().removeBacklogQuota(topic, BacklogQuota.BacklogQuotaType.destination_storage);
     }
 
     @Test(timeOut = 20000)
@@ -927,6 +994,9 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
                 .getBacklogQuotaMap(topic).isEmpty()));
         Map<BacklogQuota.BacklogQuotaType, BacklogQuota> topicQuotaMap = new HashMap<>();
         topicQuotaMap.put(BacklogQuota.BacklogQuotaType.message_age, topicQuota);
+        // The quota type the topic does not set still comes from the namespace.
+        topicQuotaMap.put(BacklogQuota.BacklogQuotaType.destination_storage,
+                namespaceQuotaMap.get(BacklogQuota.BacklogQuotaType.destination_storage));
         assertEquals(admin.topicPolicies().getBacklogQuotaMap(topic, true), topicQuotaMap);
 
         admin.namespaces().removeBacklogQuota(myNamespace, BacklogQuota.BacklogQuotaType.message_age);
@@ -936,8 +1006,10 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
                 .get(BacklogQuota.BacklogQuotaType.message_age) == null));
         Awaitility.await().untilAsserted(() -> assertTrue(admin.topicPolicies()
                 .getBacklogQuotaMap(topic).isEmpty()));
-        assertTrue(admin.topicPolicies().getBacklogQuotaMap(topic, true)
-                .get(BacklogQuota.BacklogQuotaType.message_age) == null);
+        // Nothing sets the quota type any more, so the applied read falls back to the broker default.
+        assertEquals(admin.topicPolicies().getBacklogQuotaMap(topic, true)
+                .get(BacklogQuota.BacklogQuotaType.message_age),
+                brokerQuotaMap.get(BacklogQuota.BacklogQuotaType.message_age));
     }
 
     @Test
@@ -2215,6 +2287,83 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
                 .getMaxConsumers(topic)));
         assertEquals(admin.topicPolicies().getMaxConsumers(topic, true).intValue(),
                 conf.getMaxConsumersPerTopic());
+    }
+
+    @Test
+    public void testGetMaxConsumersAppliedUsesGlobalTopicLayerWhenNoLocalPolicy() throws Exception {
+        // create topic and load it up.
+        final String topic = BrokerTestUtil.newUniqueName("persistent://" + myNamespace + "/tp");
+        admin.topics().createNonPartitionedTopic(topic);
+        Producer<?> producer = pulsarClient.newProducer().topic(topic).create();
+        PersistentTopic persistentTopic =
+                (PersistentTopic) pulsar.getBrokerService().getTopics().get(topic).get().get();
+
+        // Set a namespace-level policy so the wrong fallback value is distinguishable.
+        admin.namespaces().setMaxConsumersPerTopic(myNamespace, 7);
+        Awaitility.await().untilAsserted(() -> assertNotNull(admin.namespaces()
+                .getMaxConsumersPerTopic(myNamespace)));
+
+        // Set only a global topic policy, no local topic policy.
+        admin.topicPolicies(true).setMaxConsumers(topic, 3);
+
+        // The broker enforces the global topic value (local topic > global topic > namespace > broker).
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                persistentTopic.getHierarchyTopicPolicies().getMaxConsumerPerTopic().get(), 3));
+
+        // The applied=true read (isGlobal defaults to false) must report the enforced value,
+        // not the namespace fallback: the global topic layer must be consulted.
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topicPolicies().getMaxConsumers(topic, true).intValue(), 3));
+
+        // cleanup.
+        producer.close();
+        admin.topicPolicies(true).removeMaxConsumers(topic);
+        admin.namespaces().removeMaxConsumersPerTopic(myNamespace);
+        admin.topics().delete(topic, false);
+    }
+
+    @Test
+    public void testAppliedReadsResolveLocalTopicLayerBeforeGlobalTopicLayer() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName("persistent://" + myNamespace + "/tp");
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.namespaces().setMaxConsumersPerTopic(myNamespace, 7);
+        admin.namespaces().setRetention(myNamespace, new RetentionPolicies(70, 700));
+
+        // Set a global and a local topic policy: the local one is enforced, and is what applied=true reports
+        // whichever layer isGlobal selects.
+        admin.topicPolicies(true).setMaxConsumers(topic, 3);
+        admin.topicPolicies().setMaxConsumers(topic, 5);
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(admin.topicPolicies().getMaxConsumers(topic, true).intValue(), 5);
+            assertEquals(admin.topicPolicies(true).getMaxConsumers(topic, true).intValue(), 5);
+        });
+        // Without applied, isGlobal still selects the one layer.
+        assertEquals(admin.topicPolicies().getMaxConsumers(topic).intValue(), 5);
+        assertEquals(admin.topicPolicies(true).getMaxConsumers(topic).intValue(), 3);
+
+        // Removing the local topic policy exposes the global one, from both views.
+        admin.topicPolicies().removeMaxConsumers(topic);
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(admin.topicPolicies().getMaxConsumers(topic, true).intValue(), 3);
+            assertEquals(admin.topicPolicies(true).getMaxConsumers(topic, true).intValue(), 3);
+        });
+
+        // A policy with a more involved applied read: only a global topic policy is set.
+        admin.topicPolicies(true).setRetention(topic, new RetentionPolicies(10, 100));
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(admin.topicPolicies().getRetention(topic, true), new RetentionPolicies(10, 100)));
+
+        // Removing the global topic policy falls back to the namespace.
+        admin.topicPolicies(true).removeMaxConsumers(topic);
+        admin.topicPolicies(true).removeRetention(topic);
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(admin.topicPolicies().getMaxConsumers(topic, true).intValue(), 7);
+            assertEquals(admin.topicPolicies().getRetention(topic, true), new RetentionPolicies(70, 700));
+        });
+
+        admin.namespaces().removeMaxConsumersPerTopic(myNamespace);
+        admin.namespaces().removeRetention(myNamespace);
+        admin.topics().delete(topic, false);
     }
 
     @Test
@@ -3702,7 +3851,15 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
 
         Map<NamespaceName, CompletableFuture<SystemTopicClient.Reader<PulsarEvent>>> readerCaches =
                 ((SystemTopicBasedTopicPoliciesService) topicPoliciesService).getReaderCaches();
+        // Close the dropped readers: an open one keeps reading into the caches, and once the next test's setup
+        // deletes its namespace, it reconnects to the re-created namespace in the background
+        List<CompletableFuture<Void>> readerCloseFutures = new ArrayList<>();
+        readerCaches.values().forEach(readerFuture -> readerCloseFutures.add(
+                readerFuture.thenCompose(SystemTopicClient.Reader::closeAsync)
+                        // a reader that failed to be created has nothing to close
+                        .exceptionally(__ -> null)));
         readerCaches.clear();
+        FutureUtil.waitForAll(readerCloseFutures).join();
     }
 
     @DataProvider(name = "reloadPolicyTypes")

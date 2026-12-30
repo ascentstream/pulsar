@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
@@ -51,9 +52,11 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import org.testng.collections.Sets;
 
@@ -225,6 +228,96 @@ public class ConsumerAckTest extends ProducerConsumerBase {
                 data.messageIds.get(data.messageIds.size() - 1));
         assertEquals(data.consumer.getStats().getNumAcksSent(), 2);
         assertTrue(data.consumer.getUnAckedMessageTracker().isEmpty());
+    }
+
+    @DataProvider
+    public Object[][] cumulative() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "cumulative")
+    public void testAckWithoutGroupingWhileReconnecting(boolean cumulative) throws Exception {
+        final String topic = newTopicName();
+        // Leaves the consumer without a connection for a while after the unload
+        @Cleanup
+        PulsarClient slowReconnectClient = PulsarClient.builder()
+                .serviceUrl(lookupUrl.toString())
+                .startingBackoffInterval(3, TimeUnit.SECONDS)
+                .maxBackoffInterval(3, TimeUnit.SECONDS)
+                .build();
+        @Cleanup
+        ConsumerImpl<String> consumer = (ConsumerImpl<String>) slowReconnectClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                .subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        producer.send("msg");
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(message);
+
+        admin.topics().unload(topic);
+        Awaitility.await().until(() -> !consumer.isConnected());
+        // Without a connection, the ack waits for the subscription instead of failing
+        if (cumulative) {
+            consumer.acknowledgeCumulative(message.getMessageId());
+        } else {
+            consumer.acknowledge(message.getMessageId());
+        }
+
+        Awaitility.await().untilAsserted(() -> {
+            assertTrue(consumer.isConnected());
+            assertEquals(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog(), 0);
+        });
+    }
+
+    @DataProvider
+    public Object[][] closeClient() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "closeClient")
+    public void testAckReceiptFailsWhenClosedWhileDisconnected(boolean closeClient) throws Exception {
+        final String topic = newTopicName();
+        // Keeps the consumer without a connection after the unload
+        @Cleanup
+        PulsarClient slowReconnectClient = PulsarClient.builder()
+                .serviceUrl(lookupUrl.toString())
+                .startingBackoffInterval(60, TimeUnit.SECONDS)
+                .maxBackoffInterval(60, TimeUnit.SECONDS)
+                .build();
+        @Cleanup
+        ConsumerImpl<String> consumer = (ConsumerImpl<String>) slowReconnectClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .isAckReceiptEnabled(true)
+                .acknowledgmentGroupTime(1, TimeUnit.HOURS)
+                .subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        producer.send("msg");
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(message);
+        CompletableFuture<Void> receipt = consumer.acknowledgeAsync(message);
+
+        admin.topics().unload(topic);
+        Awaitility.await().until(() -> !consumer.isConnected());
+        assertThat(receipt).isNotDone();
+        if (closeClient) {
+            slowReconnectClient.close();
+        } else {
+            consumer.close();
+        }
+
+        assertThat(receipt).failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
     }
 
     // Send 1 non-batched message, then send N-1 messages that are in the same batch

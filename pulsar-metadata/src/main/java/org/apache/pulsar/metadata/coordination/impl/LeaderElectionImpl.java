@@ -26,8 +26,10 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.common.concurrent.FutureUtils;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -67,12 +69,26 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
 
     private final ScheduledExecutorService executor;
     private final FutureUtil.Sequencer<Void> sequencer;
+    // A newer session event or close supersedes even a retry already queued on the sequencer.
+    private long revalidationGeneration;
+    private ScheduledFuture<?> revalidationRetry;
 
     private enum InternalState {
         Init, ElectionInProgress, LeaderIsPresent, Closed
     }
 
     private InternalState internalState;
+
+    // Counts the deletions of the lock this election was notified of. A deletion can be notified before the result of
+    // a read or a write of the lock that came before it (Oxia delivers them on different threads), so an election
+    // cycle that sees the count change while it reads or writes the lock reads it again instead of settling on what
+    // may be gone.
+    private long lockDeletions;
+
+    // Whether the election may hold the lock although it doesn't lead: an election cycle took the lock, but a
+    // deletion of the lock was notified meanwhile, which may be of an older lock, so the cycle reads the lock again.
+    // Until a cycle settles the election, closing it releases the lock if it's still the election's, as when it leads.
+    private boolean holdsLockProvisionally;
 
     private static final int LEADER_ELECTION_RETRY_DELAY_SECONDS = 5;
 
@@ -150,20 +166,29 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
         }
         // First check if there's already a leader elected
         internalState = InternalState.ElectionInProgress;
+        long lockDeletionsBeforeRead = lockDeletions;
         return store.get(path).thenCompose(optLock -> {
             if (optLock.isPresent()) {
-                return handleExistingLeaderValue(optLock.get());
+                return handleExistingLeaderValue(optLock.get(), lockDeletionsBeforeRead);
             } else {
                 return tryToBecomeLeader();
             }
         });
     }
 
-    private synchronized CompletableFuture<LeaderElectionState> handleExistingLeaderValue(GetResult res) {
+    private synchronized CompletableFuture<LeaderElectionState> handleExistingLeaderValue(GetResult res,
+            long lockDeletionsBeforeRead) {
         if (internalState == InternalState.Closed) {
             // Closed while the lock was being read: the value read must not bring the election back, nor make it
             // delete the lock
             return FutureUtil.failedFuture(new AlreadyClosedException("The leader election was already closed"));
+        }
+        if (lockDeletions != lockDeletionsBeforeRead) {
+            // The lock may have been deleted after it was read: the leader it names may be gone
+            if (log.isDebugEnabled()) {
+                log.debug("A deletion of the lock on {} was notified while reading it. Reading it again.", path);
+            }
+            return elect();
         }
         T existingValue;
         try {
@@ -209,6 +234,7 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
 
     private synchronized void changeState(LeaderElectionState les) {
         internalState = InternalState.LeaderIsPresent;
+        holdsLockProvisionally = false;
         if (this.leaderElectionState != les) {
             this.leaderElectionState = les;
             try {
@@ -234,12 +260,24 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
         }
 
         CompletableFuture<LeaderElectionState> result = new CompletableFuture<>();
+        long lockDeletionsBeforeWrite = lockDeletions;
         store.put(path, payload, Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral))
                 .thenAccept(stat -> {
                     synchronized (LeaderElectionImpl.this) {
-                        if (internalState == InternalState.ElectionInProgress) {
+                        if (internalState == InternalState.ElectionInProgress
+                                && lockDeletions != lockDeletionsBeforeWrite) {
+                            // The lock may have been deleted once written: read it again rather than lead without it.
+                            // The lock may also still be there, if the deletion notified was of an older lock.
+                            holdsLockProvisionally = true;
+                            if (log.isDebugEnabled()) {
+                                log.debug("A deletion of the lock on {} was notified while taking it with {}."
+                                        + " Reading it again.", path, value);
+                            }
+                            FutureUtil.completeAfter(result, elect());
+                        } else if (internalState == InternalState.ElectionInProgress) {
                             log.info("Acquired leadership on {} with {}", path, value);
                             internalState = InternalState.LeaderIsPresent;
+                            holdsLockProvisionally = false;
                             leaderKnown(Optional.of(value));
                             if (leaderElectionState != LeaderElectionState.Leading) {
                                 leaderElectionState = LeaderElectionState.Leading;
@@ -264,7 +302,7 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
                         }
                     }
                 }).exceptionally(ex -> {
-                    if (ex.getCause() instanceof BadVersionException) {
+                    if (FutureUtil.unwrapCompletionException(ex) instanceof BadVersionException) {
                         // There was a conflict between 2 participants trying to become leaders at same time. Retry
                         // to fetch info on new leader.
                         log.info("There was a conflict between 2 participants trying to become leaders at the same "
@@ -277,7 +315,7 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
                                 return null;
                             });
                     } else {
-                        result.completeExceptionally(ex.getCause());
+                        result.completeExceptionally(ex);
                     }
                     return null;
                 });
@@ -301,6 +339,7 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
         }
 
         internalState = InternalState.Closed;
+        cancelSessionRevalidation();
         coordinationService.removeLeaderElection(path, this);
         // A closed election reports "no leader" rather than waiting or failing: callers like the
         // extensible load manager's handleNoChannelOwnerError() key off the resulting
@@ -309,9 +348,10 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
             currentLeaderFuture.complete(Optional.empty());
         }
 
-        if (leaderElectionState != LeaderElectionState.Leading) {
+        if (leaderElectionState != LeaderElectionState.Leading && !holdsLockProvisionally) {
             return CompletableFuture.completedFuture(null);
         }
+        holdsLockProvisionally = false;
 
         // Only delete the leader node if it is still ours: if our session expired, the node we
         // created is already gone and the node at the path, if any, belongs to the participant
@@ -411,42 +451,66 @@ class LeaderElectionImpl<T> implements LeaderElection<T> {
     }
 
     void handleSessionNotification(SessionEvent event) {
-        // Ensure we're only processing one session event at a time.
-        sequencer.sequential(() -> FutureUtil.composeAsync(() -> {
-            if (event == SessionEvent.Reconnected || event == SessionEvent.SessionReestablished) {
-                CompletableFuture<LeaderElectionState> revalidation;
-                synchronized (LeaderElectionImpl.this) {
-                    if (internalState == InternalState.Init || internalState == InternalState.Closed) {
-                        // Not taking part in the election: elect(T) was never called, or the election was closed
-                        return CompletableFuture.completedFuture(null);
-                    }
-                    log.info("Revalidating leadership for {}, event:{}", path, event);
-                    revalidation = elect();
+        submitSessionTask(() -> {
+            synchronized (LeaderElectionImpl.this) {
+                cancelSessionRevalidation();
+                if (!event.isConnected() || internalState == InternalState.Init
+                        || internalState == InternalState.Closed) {
+                    return CompletableFuture.completedFuture(null);
                 }
-                return revalidation.thenAccept(leaderState -> {
-                    log.info("Resynced leadership for {} - State: {}", path, leaderState);
-                }).exceptionally(ex -> {
-                    synchronized (LeaderElectionImpl.this) {
-                        if (internalState == InternalState.Closed) {
-                            if (log.isDebugEnabled()) {
-                                log.debug("Leader election closed while revalidating leadership for {}", path);
-                            }
-                            return null;
-                        }
-                    }
-                    log.warn("Failure when processing session event", ex);
-                    return null;
-                });
+                log.info("Revalidating leadership for {}, event:{}", path, event);
+                return revalidateSession(revalidationGeneration);
             }
+        });
+    }
+
+    private void cancelSessionRevalidation() {
+        revalidationGeneration++;
+        if (revalidationRetry != null) {
+            revalidationRetry.cancel(false);
+            revalidationRetry = null;
+        }
+    }
+
+    private void submitSessionTask(Supplier<CompletableFuture<Void>> task) {
+        sequencer.sequential(() -> FutureUtil.composeAsync(task, executor));
+    }
+
+    private synchronized CompletableFuture<Void> revalidateSession(long generation) {
+        if (generation != revalidationGeneration) {
             return CompletableFuture.completedFuture(null);
-        }, executor));
+        }
+        return FutureUtil.supplySafely(this::elect).handle((state, ex) -> {
+            sessionRevalidationCompleted(generation, state, ex);
+            return null;
+        });
+    }
+
+    private synchronized void sessionRevalidationCompleted(long generation, LeaderElectionState state, Throwable ex) {
+        if (generation != revalidationGeneration) {
+            return;
+        }
+        if (ex == null) {
+            revalidationRetry = null;
+            log.info("Resynced leadership for {} - State: {}", path, state);
+            return;
+        }
+        if (revalidationRetry == null) {
+            log.warn("Failed to revalidate leadership for {}, retrying", path, ex);
+        }
+        revalidationRetry = executor.schedule(() -> submitSessionTask(() -> revalidateSession(generation)),
+                LEADER_ELECTION_RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
     }
 
     // Called for the notifications on the path of this election
     void handlePathNotification(Notification notification) {
         synchronized (this) {
+            if (notification.getType() == NotificationType.Deleted) {
+                lockDeletions++;
+            }
             if (internalState != InternalState.LeaderIsPresent) {
-                // Ignoring notification since we're not trying to become leader
+                // Not taking part in the election, or an election cycle is in progress: it checks the deletions once
+                // it has read or written the lock
                 return;
             }
 

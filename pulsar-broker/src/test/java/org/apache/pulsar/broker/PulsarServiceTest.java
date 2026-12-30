@@ -19,25 +19,43 @@
 package org.apache.pulsar.broker;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import static org.testng.AssertJUnit.assertSame;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import lombok.Cleanup;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.bookkeeper.common.util.OrderedScheduler;
+import org.apache.bookkeeper.mledger.offload.Offloaders;
+import org.apache.bookkeeper.mledger.offload.OffloadersCache;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.loadbalance.LoadManager;
@@ -46,8 +64,10 @@ import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerService;
 import org.apache.pulsar.metadata.api.MetadataCacheConfig;
@@ -59,6 +79,8 @@ import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
+import org.apache.pulsar.packages.management.core.MockedPackagesStorageProvider;
+import org.apache.pulsar.packages.management.core.PackagesManagement;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.apache.pulsar.zookeeper.ZookeeperServerTest;
 import org.apache.zookeeper.CreateMode;
@@ -73,10 +95,24 @@ import org.testng.annotations.Test;
 public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
 
     private boolean useStaticPorts = false;
+    private volatile Function<Consumer<PulsarClientImpl.PulsarClientImplBuilder>, PulsarClientImpl>
+            healthCheckerClientFactory;
 
     @Override
     protected void setup() throws Exception {
         super.internalSetup();
+    }
+
+    @Override
+    protected void beforePulsarStart(PulsarService pulsar) throws Exception {
+        super.beforePulsarStart(pulsar);
+        // Stubbed before the broker starts, since its threads call the spy too: Mockito takes a call from any thread
+        // that lands in a doReturn(...).when(pulsar) stubbing as the stubbed call
+        doAnswer(invocation -> {
+            Function<Consumer<PulsarClientImpl.PulsarClientImplBuilder>, PulsarClientImpl> factory =
+                    healthCheckerClientFactory;
+            return factory != null ? factory.apply(invocation.getArgument(0)) : invocation.callRealMethod();
+        }).when(pulsar).createClientImpl(any(Consumer.class));
     }
 
     @AfterMethod(alwaysRun = true)
@@ -84,6 +120,7 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
     protected void cleanup() throws Exception {
         super.internalCleanup();
         useStaticPorts = false;
+        healthCheckerClientFactory = null;
     }
 
     @Override
@@ -119,6 +156,36 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
 
         WorkerService actualWorkerService = pulsarService.getWorkerService();
         assertSame(expectedWorkerService, actualWorkerService);
+    }
+
+    /**
+     * Verifies that the packages management service is available when the function worker service starts, so the
+     * function instances the worker schedules right after a broker restart can download their package URLs.
+     */
+    @Test
+    public void testPackagesManagementStartsBeforeWorkerService() throws Exception {
+        AtomicReference<PulsarService> pulsarRef = new AtomicReference<>();
+        AtomicReference<PackagesManagement> packagesManagementAtWorkerStart = new AtomicReference<>();
+        WorkerService workerService = mock(WorkerService.class);
+        doAnswer(invocation -> {
+            packagesManagementAtWorkerStart.set(pulsarRef.get().getPackagesManagement());
+            return null;
+        }).when(workerService).start(any(), any(), any());
+
+        @Cleanup
+        PulsarTestContext context = PulsarTestContext.builder()
+                .configCustomizer(config -> {
+                    config.setEnablePackagesManagement(true);
+                    config.setPackagesManagementStorageProvider(MockedPackagesStorageProvider.class.getName());
+                })
+                .functionWorkerService(workerService)
+                .pulsarServiceCustomizer(pulsarRef::set)
+                .build();
+
+        verify(workerService).start(any(), any(), any());
+        assertThat(packagesManagementAtWorkerStart.get())
+                .isNotNull()
+                .isSameAs(context.getPulsarService().getPackagesManagement());
     }
 
     /**
@@ -229,6 +296,19 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
                 "http://localhost:" + pulsar.getWebService().getListenPortHTTP().get());
         assertEquals(pulsar.getWebServiceAddressTls(),
                 "https://localhost:" + pulsar.getWebService().getListenPortHTTPS().get());
+    }
+
+    @Test
+    public void testOffloaderReadSchedulerWithoutConfiguredReadThreads() throws Exception {
+        cleanup();
+        setup();
+        // Offload policies built from a broker.conf that sets a driver but no managedLedgerOffloadReadThreads
+        // leave the read threads null, and the scheduler must fall back to the default instead of failing
+        OffloadPoliciesImpl policies = OffloadPoliciesImpl.create(new Properties());
+        assertNull(policies.getManagedLedgerOffloadReadThreads());
+        OrderedScheduler scheduler = pulsar.getOffloaderReadScheduler(policies);
+        assertNotNull(scheduler);
+        assertFalse(scheduler.isShutdown());
     }
 
     @Test
@@ -368,6 +448,37 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test
+    public void testCloseClosesHealthCheckerBeingCreated() throws Exception {
+        setup();
+        PulsarClientImpl healthCheckerClient = mock(PulsarClientImpl.class);
+        AtomicBoolean monitorHeldOnClose = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            monitorHeldOnClose.set(Thread.holdsLock(pulsar));
+            return null;
+        }).when(healthCheckerClient).close();
+        Thread closingThread = new Thread(pulsar::closeAsync, "closing-broker");
+        // The broker starts closing while getHealthChecker() creates the health checker under the service's lock,
+        // and the creation ends once the close waits for that lock
+        healthCheckerClientFactory = customizer -> {
+            Thread creatingThread = Thread.currentThread();
+            closingThread.start();
+            Awaitility.await().until(() -> {
+                ThreadInfo threadInfo = ManagementFactory.getThreadMXBean().getThreadInfo(closingThread.getId());
+                return threadInfo != null
+                        && threadInfo.getThreadState() == Thread.State.BLOCKED
+                        && threadInfo.getLockOwnerId() == creatingThread.getId();
+            });
+            return healthCheckerClient;
+        };
+
+        pulsar.getHealthChecker();
+        closingThread.join(TimeUnit.SECONDS.toMillis(30));
+        assertThat(closingThread.isAlive()).as("close still running").isFalse();
+        verify(healthCheckerClient).close();
+        assertThat(monitorHeldOnClose.get()).isFalse();
+    }
+
     @DataProvider
     public Object[][] ownershipLockExpiryScenarios() {
         return new Object[][] {{true}, {false}};
@@ -443,6 +554,47 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
         conf.setWebSocketServiceEnabled(true);
         setup();
         assertThat(pulsar.getWebSocketService()).as("embedded WebSocket service").isNotNull();
+    }
+
+    @Test
+    public void testCreateManagedLedgerOffloaderUsesBrokerOffloadersDirectoryWhenPolicyHasNone() throws Exception {
+        final var config = new ServiceConfiguration();
+        config.setClusterName("test");
+        config.setOffloadersDirectory("/probe/broker-offloaders");
+        config.setNarExtractionDirectory("/probe/nar");
+        @Cleanup final var pulsar = new PulsarService(config);
+        final var offloadersCache = mock(OffloadersCache.class);
+        when(offloadersCache.getOrLoadOffloaders(any(), any())).thenReturn(new Offloaders());
+        FieldUtils.writeField(pulsar, "offloadersCache", offloadersCache, true);
+
+        // The loaded offloaders hold no driver, so the creation fails after the directory has been resolved.
+        final var withoutDirectory = new OffloadPoliciesImpl();
+        withoutDirectory.setManagedLedgerOffloadDriver("probe-driver");
+        assertThatThrownBy(() -> pulsar.createManagedLedgerOffloader(withoutDirectory))
+                .isInstanceOf(PulsarServerException.class);
+        verify(offloadersCache).getOrLoadOffloaders(eq("/probe/broker-offloaders"), eq("/probe/nar"));
+
+        final var withDirectory = new OffloadPoliciesImpl();
+        withDirectory.setManagedLedgerOffloadDriver("probe-driver");
+        withDirectory.setOffloadersDirectory("/probe/policy-offloaders");
+        assertThatThrownBy(() -> pulsar.createManagedLedgerOffloader(withDirectory))
+                .isInstanceOf(PulsarServerException.class);
+        verify(offloadersCache).getOrLoadOffloaders(eq("/probe/policy-offloaders"), eq("/probe/nar"));
+    }
+
+    @Test
+    public void testCreateManagedLedgerOffloaderFailsWithoutAnyOffloadersDirectory() throws Exception {
+        final var config = new ServiceConfiguration();
+        config.setClusterName("test");
+        config.setOffloadersDirectory(null);
+        @Cleanup final var pulsar = new PulsarService(config);
+
+        final var offloadPolicies = new OffloadPoliciesImpl();
+        offloadPolicies.setManagedLedgerOffloadDriver("probe-driver");
+        assertThatThrownBy(() -> pulsar.createManagedLedgerOffloader(offloadPolicies))
+                .isInstanceOf(PulsarServerException.class)
+                .hasRootCauseMessage("Offloader driver is configured to be 'probe-driver'"
+                        + " but no offloaders directory is configured.");
     }
 
     @Test

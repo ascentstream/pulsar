@@ -25,7 +25,6 @@ import io.opentelemetry.exporter.prometheus.PrometheusHttpServer;
 import io.opentelemetry.instrumentation.runtimetelemetry.RuntimeTelemetry;
 import io.opentelemetry.instrumentation.runtimetelemetry.RuntimeTelemetryBuilder;
 import io.opentelemetry.instrumentation.runtimetelemetry.internal.Experimental;
-import io.opentelemetry.instrumentation.runtimetelemetry.internal.Internal;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.autoconfigure.AutoConfiguredOpenTelemetrySdk;
 import io.opentelemetry.sdk.autoconfigure.AutoConfiguredOpenTelemetrySdkBuilder;
@@ -74,6 +73,10 @@ public class OpenTelemetryService implements Closeable {
                                 @VisibleForTesting Consumer<AutoConfiguredOpenTelemetrySdkBuilder> builderCustomizer) {
         checkArgument(StringUtils.isNotBlank(clusterName), "Cluster name cannot be empty");
         var sdkBuilder = AutoConfiguredOpenTelemetrySdk.builder();
+        // The owner of this service closes it, which closes the SDK. A JVM shutdown hook registered by the SDK
+        // would never be removed and would keep every SDK instance, and what its instruments reference, reachable
+        // until the JVM exits.
+        sdkBuilder.disableShutdownHook();
 
         sdkBuilder.addPropertiesSupplier(() -> Map.of(
                 OTEL_SDK_DISABLED_KEY, "true",
@@ -127,8 +130,7 @@ public class OpenTelemetryService implements Closeable {
         // For a list of exposed metrics, see https://opentelemetry.io/docs/specs/semconv/runtime/jvm-metrics/
         RuntimeTelemetryBuilder runtimeTelemetryBuilder =
                 RuntimeTelemetry.builder(openTelemetrySdkReference.get());
-        // Disable JFR-based telemetry and rely on JMX-based metrics only.
-        Internal.setDisableAllJfrFeatures(runtimeTelemetryBuilder, true);
+        // Leave JFR metrics unselected (disabled by default) and rely on JMX-based metrics only.
         // Emit experimental JMX-based runtime metrics in addition to the stable ones.
         Experimental.setEmitExperimentalMetrics(runtimeTelemetryBuilder, true);
         runtimeTelemetryReference.set(runtimeTelemetryBuilder.build());

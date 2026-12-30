@@ -211,6 +211,7 @@ class PythonInstance(object):
         "crypto_key_reader": crypto_key_reader
       }
       consumer_args.update(nack_args)
+      consumer_args.update(self.get_crypto_failure_action_args(consumer_conf))
       if consumer_conf.HasField("receiverQueueSize"):
         consumer_args["receiver_queue_size"] = consumer_conf.receiverQueueSize.value
 
@@ -251,11 +252,15 @@ class PythonInstance(object):
   def actual_execution(self):
     Log.debug("Started Thread for executing the function")
 
+    failed = False
     while True:
       try:
         msg = self.queue.get(True)
         if isinstance(msg, InternalQuitMessage):
           break
+        if failed:
+          # Drain the listener queue until join() posts the quit message. Leave inputs for replay.
+          continue
         Log.debug("Got a message from topic %s" % msg.topic)
         input_object = msg.message.value()
         if not msg.use_schema:
@@ -286,6 +291,8 @@ class PythonInstance(object):
         except Exception as e:
           Log.exception("Exception while executing user method")
           self.stats.incr_total_user_exceptions(e)
+          if self.effectively_once:
+            raise
           # If function throws exception then send neg ack for input message back to broker
           msg.consumer.negative_acknowledge(msg.message)
 
@@ -299,12 +306,15 @@ class PythonInstance(object):
       except Exception as e:
         Log.error("Uncaught exception in Python instance: %s" % e);
         self.stats.incr_total_sys_exceptions(e)
-        if msg:
+        if self.effectively_once:
+          failed = True
+          os.kill(os.getpid(), signal.SIGTERM)
+        elif msg:
           msg.consumer.negative_acknowledge(msg.message)
 
   def done_producing(self, consumer, orig_message, topic, result, sent_message):
     if result == pulsar.Result.Ok:
-      if self.auto_ack and self.atleast_once or self.effectively_once:
+      if self.auto_ack and self.atleast_once:
         consumer.acknowledge(orig_message)
     else:
       error_msg = "Failed to publish to topic [%s] with error [%s] with src message id [%s]" % (topic, result, orig_message.message_id())
@@ -340,16 +350,18 @@ class PythonInstance(object):
       if self.output_schema == DEFAULT_SCHEMA:
         output_object = self.output_serde.serialize(output)
 
+      if self.effectively_once and output_object is None:
+        raise ValueError("Serializer returned None for a non-empty function result")
       if output_object is not None:
         props = {}
         if self.instance_config.function_details.sink.forwardSourceMessageProperty:
           props = msg.message.properties()
         props.update({"__pfn_input_topic__" : str(msg.topic), "__pfn_input_msg_id__" : base64ify(msg.message.message_id().serialize())})
         if self.effectively_once:
-          self.producer.send_async(output_object,
-                                   partial(self.done_producing, msg.consumer, msg.message, self.producer.topic()),
-                                   properties=props,
-                                   sequence_id=self.contextimpl.get_message_sequence_id())
+          # Do not advance the producer sequence or acknowledge a later None result before this send succeeds.
+          self.producer.send(output_object, properties=props,
+                             sequence_id=self.contextimpl.get_message_sequence_id())
+          msg.consumer.acknowledge_cumulative(msg.message)
           Log.debug("Send message with sequence ID [%s] using the producer [%s] in effectively_once mode." %
                     (self.contextimpl.get_message_sequence_id(), self.producer.producer_name()))
         else:
@@ -407,7 +419,7 @@ class PythonInstance(object):
         schema=self.output_schema,
         producer_name=producer_name,
         block_if_queue_full=True,
-        batching_enabled=True,
+        batching_enabled=not self.effectively_once,
         batching_type=batch_type,
         batching_max_publish_delay_ms=10,
         compression_type=compression_type,
@@ -610,9 +622,11 @@ class PythonInstance(object):
 
   def get_crypto_reader(self, crypto_spec):
     crypto_key_reader = None
-    if crypto_spec is not None:
+    # An unset cryptoSpec reads as an empty default message rather than None, so treat a spec
+    # without a reader class or config as "no crypto" instead of failing to parse "" as JSON.
+    if crypto_spec is not None and (crypto_spec.cryptoKeyReaderClassName or crypto_spec.cryptoKeyReaderConfig):
       try:
-        crypto_config = json.loads(crypto_spec.cryptoKeyReaderConfig)
+        crypto_config = json.loads(crypto_spec.cryptoKeyReaderConfig) if crypto_spec.cryptoKeyReaderConfig else {}
         if crypto_spec.cryptoKeyReaderClassName == "" or crypto_spec.cryptoKeyReaderClassName is None:
           crypto_key_reader = pulsar.CryptoKeyReader(**crypto_config)
         else:
@@ -620,3 +634,35 @@ class PythonInstance(object):
       except Exception as e:
         Log.error("Failed to load the crypto key reader from spec: %s, error: %s" % (crypto_spec, e))
     return crypto_key_reader
+
+  def get_crypto_failure_action_args(self, consumer_conf):
+    """Build the crypto failure action argument for Client.subscribe().
+
+    Returns a dict to splat into the subscribe() call: either empty, or carrying
+    crypto_failure_action.
+
+    ConsumerSpec.cryptoSpec.consumerCryptoFailureAction tells the client what to do when an
+    input message cannot be decrypted. The Java runtime applies it in PulsarSource
+    (cb.cryptoFailureAction(...)); the Python runtime previously dropped it, so the client
+    default (FAIL) always applied and a configured DISCARD or CONSUME was silently ignored.
+
+    The argument is omitted when no cryptoSpec is configured rather than passed as None,
+    because subscribe() validates it with _check_type(ConsumerCryptoFailureAction, ...) rather
+    than _check_type_or_none, so None would fail for every function without crypto - the same
+    constraint get_negative_ack_args documents for its delay. When a cryptoSpec is present the
+    action is always forwarded: the proto3 enum default (FAIL) equals the client default, so an
+    unset action keeps today's behavior while DISCARD and CONSUME now reach the client. The
+    producer-only value (SEND) is not meaningful for a consumer and falls back to FAIL, like
+    the compression mapping treats values without a consumer equivalent. The Java runtime
+    rejects SEND instead (CryptoUtils.getConsumerCryptoFailureAction throws); the Python
+    runtime keeps the function running on the client default rather than fail at startup.
+    """
+    if not consumer_conf.HasField("cryptoSpec"):
+      return {}
+
+    if consumer_conf.cryptoSpec.consumerCryptoFailureAction == Function_pb2.CryptoSpec.FailureAction.Value("DISCARD"):
+      return {"crypto_failure_action": pulsar.ConsumerCryptoFailureAction.DISCARD}
+    if consumer_conf.cryptoSpec.consumerCryptoFailureAction == Function_pb2.CryptoSpec.FailureAction.Value("CONSUME"):
+      return {"crypto_failure_action": pulsar.ConsumerCryptoFailureAction.CONSUME}
+
+    return {"crypto_failure_action": pulsar.ConsumerCryptoFailureAction.FAIL}

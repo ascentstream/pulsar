@@ -112,7 +112,8 @@ public class DirectProxyHandler {
                     originalAuthState != null && service.getConfiguration().isForwardAuthorizationCredentials();
             AuthenticationDataSource authDataSource = forwardOriginal ? binaryAuthSession.getOriginalAuthData() :
                     binaryAuthSession.getAuthenticationData();
-            String commandData = authDataSource.getCommandData();
+            // An anonymous client has no authentication data.
+            String commandData = authDataSource != null ? authDataSource.getCommandData() : null;
             if (commandData != null) {
                 clientAuthData = AuthData.of(commandData.getBytes(StandardCharsets.UTF_8));
             } else {

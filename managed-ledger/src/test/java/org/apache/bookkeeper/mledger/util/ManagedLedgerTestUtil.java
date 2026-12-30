@@ -25,6 +25,14 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 public abstract class ManagedLedgerTestUtil {
 
     /**
+     * Creates the default test config with inline read completion enabled, matching the broker default.
+     * Disables message metadata parsing because most tests store raw bytes rather than Pulsar messages.
+     */
+    public static ManagedLedgerConfig defaultConfig() {
+        return rawEntryConfig();
+    }
+
+    /**
      * Creates a config for tests that store raw bytes rather than serialized Pulsar messages.
      * Disables message metadata parsing when entries are inserted into the cache or read from storage.
      */

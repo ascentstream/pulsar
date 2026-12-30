@@ -18,7 +18,17 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Collections;
+import org.apache.pulsar.common.policies.data.stats.NonPersistentPartitionedTopicStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.NonPersistentReplicatorStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.NonPersistentTopicStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.PartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -33,6 +43,45 @@ public class ReplicatorStatsTest {
         } catch (NullPointerException ne) {
             // ok
         }
+    }
+
+    @Test
+    public void testReplicatorCountersAcrossPartitions() throws Exception {
+        TopicStatsImpl partition = new TopicStatsImpl();
+        ReplicatorStatsImpl replicator = new ReplicatorStatsImpl();
+        replicator.incrementPublishCount(3, 30);
+        replicator.incrementMsgOutCounter();
+        replicator.incrementBytesOutCounter(12);
+        partition.replication.put("remote", replicator);
+
+        ObjectMapper mapper = ObjectMapperFactory.getMapper().getObjectMapper();
+        TopicStats remote = mapper.readValue(mapper.writeValueAsBytes(partition), TopicStats.class);
+        assertThat(remote.getReplication().get("remote").getMsgInCount()).isEqualTo(3);
+
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(partition);
+        aggregate.add(remote);
+        ReplicatorStats total = aggregate.getReplication().get("remote");
+        assertThat(total.getMsgInCount()).isEqualTo(6);
+        assertThat(total.getBytesInCount()).isEqualTo(60);
+        assertThat(total.getMsgOutCount()).isEqualTo(2);
+        assertThat(total.getBytesOutCount()).isEqualTo(24);
+    }
+
+    @Test
+    public void testNonPersistentReplicatorDropsAcrossPartitions() throws Exception {
+        NonPersistentTopicStatsImpl partition = new NonPersistentTopicStatsImpl();
+        NonPersistentReplicatorStatsImpl replicator = new NonPersistentReplicatorStatsImpl();
+        replicator.incrementMsgDropCount();
+        partition.getReplication().put("remote", replicator);
+
+        ObjectMapper mapper = ObjectMapperFactory.getMapper().getObjectMapper();
+        NonPersistentTopicStats remote = mapper.readValue(mapper.writeValueAsBytes(partition),
+                NonPersistentTopicStats.class);
+        NonPersistentPartitionedTopicStatsImpl aggregate = new NonPersistentPartitionedTopicStatsImpl();
+        aggregate.add(partition);
+        aggregate.add(remote);
+        assertThat(aggregate.getReplication().get("remote").getMsgDropCount()).isEqualTo(2);
     }
 
     @Test
@@ -55,5 +104,25 @@ public class ReplicatorStatsTest {
         Assert.assertEquals(replicatorStats.replicationBacklog, 8);
         Assert.assertTrue(replicatorStats.connected);
         Assert.assertEquals(replicatorStats.replicationDelayInSeconds, 3);
+    }
+
+    @Test
+    public void testReplicationDiagnosticsRoundTrip() throws Exception {
+        ObjectMapper mapper = ObjectMapperFactory.getMapper().getObjectMapper();
+        ReplicatorHealth health = new ReplicatorHealth(true, null);
+        JsonNode healthJson = mapper.valueToTree(health);
+        Assert.assertTrue(healthJson.get("healthy").booleanValue());
+        Assert.assertTrue(healthJson.get("message").isNull());
+        Assert.assertEquals(mapper.treeToValue(healthJson, ReplicatorHealth.class), health);
+
+        ReplicatorInternalStats stats = new ReplicatorInternalStats(1, 5, null, null,
+                new ReplicatorInternalStats.Failure(1, "read failed"), null,
+                new ReplicatorInternalStats.ProducerRetry(2, "ChecksumError", null),
+                Collections.singletonList(new ReplicatorInternalStats.ReadTask("1:2", 3, null, 0, false, null)));
+        JsonNode json = mapper.valueToTree(stats);
+        Assert.assertTrue(json.get("sendingMessageSchemaCompatible").isNull());
+        Assert.assertTrue(json.get("lastProducerRetry").get("sourcePosition").isNull());
+        Assert.assertTrue(json.get("inFlightTasks").get(0).get("entries").isNull());
+        Assert.assertEquals(mapper.treeToValue(json, ReplicatorInternalStats.class), stats);
     }
 }

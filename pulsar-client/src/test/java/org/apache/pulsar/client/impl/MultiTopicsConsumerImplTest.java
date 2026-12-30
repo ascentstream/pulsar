@@ -21,46 +21,81 @@ package org.apache.pulsar.client.impl;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createDelayedCompletedFuture;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createExceptionFuture;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createPulsarClientMockWithMockedClientCnx;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import com.google.common.collect.Sets;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.netty.util.TimerTask;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import lombok.Cleanup;
+import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Messages;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.lookup.GetTopicsResult;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -166,6 +201,254 @@ public class MultiTopicsConsumerImplTest {
         return impl;
     }
 
+    @Test(timeOut = 10000)
+    public void testUnsubscribeThenCloseClosesConsumerInterceptors() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(clientMock, conf, executorProvider,
+                new CompletableFuture<>(), Schema.BYTES,
+                new ConsumerInterceptors<>(Collections.singletonList(interceptor)), true);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        when(partitionConsumer.unsubscribeAsync(anyBoolean())).thenReturn(CompletableFuture.completedFuture(null));
+        when(partitionConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+
+        impl.unsubscribeAsync().get(5, TimeUnit.SECONDS);
+        // unsubscribe() leaves the consumer Closed, and the later close() returns early, so the interceptors
+        // must be closed by the unsubscribe itself.
+        assertThat(impl.getState()).isEqualTo(HandlerState.State.Closed);
+
+        impl.closeAsync().get(5, TimeUnit.SECONDS);
+
+        verify(interceptor).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testPartitionUpdateSkipsInitialSubscriptionDuringRollback() throws Exception {
+        String topic = "persistent://public/default/initial-subscription";
+        String failedPartition = topic + "-partition-0";
+        String pendingPartition = topic + "-partition-1";
+        ClientCnx connection = ClientTestFixtures.mockClientCnx();
+        PulsarClientImpl client = createPulsarClientMockWithMockedClientCnx(
+                executorProvider, internalExecutor, connection);
+        when(client.timer().newTimeout(any(), eq(60L), eq(TimeUnit.SECONDS))).thenAnswer(invocation -> {
+            Timeout timeout = mock(Timeout.class);
+            TimerTask task = invocation.getArgument(0);
+            when(timeout.task()).thenReturn(task);
+            return timeout;
+        });
+        PulsarClientException failure = new PulsarClientException.AuthorizationException("lookup denied");
+        when(client.getConnection(eq(failedPartition), anyInt()))
+                .thenReturn(FutureUtil.failedFuture(failure))
+                .thenReturn(CompletableFuture.completedFuture(Pair.of(connection, false)));
+        CompletableFuture<Pair<ClientCnx, Boolean>> pendingConnection = new CompletableFuture<>();
+        when(client.getConnection(eq(pendingPartition), anyInt())).thenReturn(pendingConnection);
+        when(client.getPartitionsForTopic(topic, false))
+                .thenReturn(CompletableFuture.completedFuture(Arrays.asList(failedPartition, pendingPartition)));
+
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.getTopicNames().add(topic);
+        conf.setSubscriptionName("subscription");
+        conf.setAutoUpdatePartitions(true);
+        CompletableFuture<Consumer<byte[]>> subscription = new CompletableFuture<>();
+        MultiTopicsConsumerImpl<byte[]> parent = MultiTopicsConsumerImpl.createPartitionedConsumer(
+                client, conf, executorProvider, subscription, 2, Schema.BYTES, null);
+        Timeout timeout = parent.getPartitionsAutoUpdateTimeout();
+        ConsumerImpl<byte[]> failedChild = parent.consumers.get(failedPartition);
+        assertTrue(failedChild.subscribeFuture().isCompletedExceptionally());
+
+        // Closing a consumer waits for its dead letter producer, which keeps the rollback pending.
+        CompletableFuture<Void> rollbackStarted = new CompletableFuture<>();
+        CompletableFuture<Void> producerClosed = new CompletableFuture<>();
+        Producer<byte[]> deadLetterProducer = mock(Producer.class);
+        when(deadLetterProducer.closeAsync()).thenAnswer(invocation -> {
+            rollbackStarted.complete(null);
+            return producerClosed;
+        });
+        FieldUtils.writeField(failedChild, "deadLetterProducer",
+                CompletableFuture.completedFuture(deadLetterProducer), true);
+
+        ConsumerImpl<byte[]> childAfterUpdate = null;
+        try {
+            pendingConnection.completeExceptionally(failure);
+            rollbackStarted.get(5, TimeUnit.SECONDS);
+            assertFalse(subscription.isDone());
+
+            // Rollback has captured the original children, but their asynchronous close is still pending.
+            PartitionsChangedListener listener = parent.topicsPartitionChangedListener;
+            listener.onTopicsExtended(Arrays.asList(topic)).get(5, TimeUnit.SECONDS);
+            childAfterUpdate = parent.consumers.get(failedPartition);
+            assertSame(childAfterUpdate, failedChild, "Partition update replaced a child during initial rollback");
+            verify(client).getConnection(eq(failedPartition), anyInt());
+        } finally {
+            producerClosed.complete(null);
+            try {
+                expectThrows(ExecutionException.class, () -> subscription.get(5, TimeUnit.SECONDS));
+            } finally {
+                if (childAfterUpdate != null && childAfterUpdate != failedChild) {
+                    childAfterUpdate.closeAsync().get(5, TimeUnit.SECONDS);
+                }
+            }
+        }
+        assertTrue(parent.getPartitions().isEmpty());
+        // An expired timeout can still run after cleanup cancelled partition updates.
+        timeout.task().run(timeout);
+        assertNull(parent.getPartitionsAutoUpdateTimeout());
+    }
+
+    @Test
+    public void testFailedPartitionedSubscribeClosesInterceptorsOnce() throws Exception {
+        String topic = "persistent://public/default/failed-subscribe-interceptors";
+        String partition = topic + "-partition-0";
+        PulsarClientImpl client = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        client.getConfiguration().setStatsIntervalSeconds(0);
+        when(client.getConnection(eq(partition), anyInt())).thenReturn(FutureUtil.failedFuture(
+                new PulsarClientException.AuthorizationException("lookup denied")));
+
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.getTopicNames().add(topic);
+        conf.setSubscriptionName("subscription");
+        CompletableFuture<Consumer<byte[]>> subscription = new CompletableFuture<>();
+        MultiTopicsConsumerImpl<byte[]> parent = MultiTopicsConsumerImpl.createPartitionedConsumer(
+                client, conf, executorProvider, subscription, 1, Schema.BYTES,
+                new ConsumerInterceptors<>(Collections.singletonList(interceptor)));
+
+        expectThrows(ExecutionException.class, () -> subscription.get(5, TimeUnit.SECONDS));
+        assertEquals(parent.getState(), HandlerState.State.Failed);
+        verify(interceptor).close();
+    }
+
+    @Test
+    public void testCloseWaitsForPartitionReplacement() throws Exception {
+        String topic = "persistent://public/default/close-during-retry";
+        String first = topic + "-partition-0";
+        String second = topic + "-partition-1";
+        ClientCnx connection = ClientTestFixtures.mockClientCnx();
+        PulsarClientImpl client = createPulsarClientMockWithMockedClientCnx(
+                executorProvider, internalExecutor, connection);
+        client.getConfiguration().setStatsIntervalSeconds(0);
+        doReturn(CompletableFuture.completedFuture(Arrays.asList(first, second)))
+                .when(client).getPartitionsForTopic(topic, false);
+        CountDownLatch lookupStarted = new CountDownLatch(1);
+        CountDownLatch continueLookup = new CountDownLatch(1);
+        doReturn(FutureUtil.failedFuture(new PulsarClientException.AuthorizationException("denied")))
+                .doAnswer(invocation -> {
+                    lookupStarted.countDown();
+                    assertTrue(continueLookup.await(20, TimeUnit.SECONDS));
+                    return CompletableFuture.completedFuture(Pair.of(connection, false));
+                }).when(client).getConnection(eq(second), anyInt());
+
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.getTopicNames().add(topic);
+        conf.setSubscriptionName("subscription");
+        conf.setAutoUpdatePartitions(true);
+        CompletableFuture<Consumer<byte[]>> subscribed = new CompletableFuture<>();
+        MultiTopicsConsumerImpl<byte[]> parent = MultiTopicsConsumerImpl.createPartitionedConsumer(
+                client, conf, executorProvider, subscribed, 1, Schema.BYTES, null);
+        subscribed.get(10, TimeUnit.SECONDS);
+
+        PartitionsChangedListener updates = parent.topicsPartitionChangedListener;
+        updates.onTopicsExtended(Arrays.asList(topic)).get(10, TimeUnit.SECONDS);
+        assertTrue(parent.consumers.get(second).subscribeFuture().isCompletedExceptionally());
+
+        CompletableFuture<Void> retry = CompletableFuture.runAsync(() ->
+                updates.onTopicsExtended(Arrays.asList(topic)).join());
+        CompletableFuture<Void> close;
+        CompletableFuture<Void> secondClose;
+        try {
+            assertTrue(lookupStarted.await(10, TimeUnit.SECONDS));
+            close = parent.closeAsync();
+            assertFalse(close.isDone(), "close must wait until the replacement is published");
+            secondClose = parent.closeAsync();
+            assertFalse(secondClose.isDone(), "concurrent callers must wait for the same shutdown");
+        } finally {
+            continueLookup.countDown();
+        }
+        close.get(10, TimeUnit.SECONDS);
+        secondClose.get(10, TimeUnit.SECONDS);
+        retry.get(10, TimeUnit.SECONDS);
+        ConsumerImpl<byte[]> replacement = parent.consumers.get(second);
+        assertEquals(parent.getState(), HandlerState.State.Closed);
+        try {
+            assertFalse(replacement.isConnected(), "Replacement still connected after parent.closeAsync() completed");
+        } finally {
+            replacement.closeAsync().get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testPartitionUpdateJittersFailedSubscriptionsOnly() throws Exception {
+        String topic = "persistent://public/default/partition-update";
+        String partition = topic + "-partition-0";
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        Timer timer = mock(Timer.class);
+        List<Timeout> scheduled = new ArrayList<>();
+        List<Long> delays = new ArrayList<>();
+        List<TimeUnit> units = new ArrayList<>();
+        when(clientMock.timer()).thenReturn(timer);
+        when(timer.newTimeout(any(), anyLong(), any())).thenAnswer(invocation -> {
+            TimerTask task = invocation.getArgument(0);
+            Timeout timeout = mock(Timeout.class);
+            when(timeout.task()).thenReturn(task);
+            scheduled.add(timeout);
+            delays.add(invocation.getArgument(1));
+            units.add(invocation.getArgument(2));
+            return timeout;
+        });
+
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        conf.setAutoUpdatePartitions(true);
+        conf.setAutoUpdatePartitionsIntervalSeconds(60);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(clientMock, conf, executorProvider,
+                new CompletableFuture<>(), Schema.BYTES, null, true);
+        impl.partitionedTopics.put(topic, 1);
+        impl.topicsForPartitionUpdate.add(topic);
+        ConsumerImpl<byte[]> child = mock(ConsumerImpl.class);
+        when(child.subscribeFuture()).thenReturn(CompletableFuture.completedFuture(child));
+        impl.consumers.put(partition, child);
+        CompletableFuture<List<String>> healthyLookup = new CompletableFuture<>();
+        CompletableFuture<List<String>> failedLookup = new CompletableFuture<>();
+        when(clientMock.getPartitionsForTopic(topic, false)).thenReturn(healthyLookup, failedLookup);
+
+        // Healthy children start the metadata check immediately and only schedule the next periodic check.
+        scheduled.get(0).task().run(scheduled.get(0));
+        verify(clientMock, times(1)).getPartitionsForTopic(topic, false);
+        assertEquals(scheduled.size(), 2);
+        assertEquals(units.get(1), TimeUnit.SECONDS);
+        scheduled.get(1).task().run(scheduled.get(1));
+        verify(clientMock, times(1)).getPartitionsForTopic(topic, false);
+        assertEquals(scheduled.size(), 3);
+        healthyLookup.complete(Arrays.asList(partition));
+        assertTrue(impl.partitionsAutoUpdateFuture.isDone());
+
+        // A failed child schedules one short delay, and further ticks cannot overlap it.
+        when(child.subscribeFuture()).thenReturn(FutureUtil.failedFuture(new RuntimeException("failed")));
+        scheduled.get(2).task().run(scheduled.get(2));
+        verify(clientMock, times(1)).getPartitionsForTopic(topic, false);
+        assertEquals(scheduled.size(), 5);
+        assertEquals(units.get(3), TimeUnit.MILLISECONDS);
+        assertTrue(delays.get(3) >= 0 && delays.get(3) <= 5_000);
+        assertEquals(units.get(4), TimeUnit.SECONDS);
+        scheduled.get(4).task().run(scheduled.get(4));
+        assertEquals(scheduled.size(), 6);
+        assertEquals(units.get(5), TimeUnit.SECONDS);
+        scheduled.get(3).task().run(scheduled.get(3));
+        verify(clientMock, times(2)).getPartitionsForTopic(topic, false);
+        assertFalse(impl.partitionsAutoUpdateFuture.isDone());
+        scheduled.get(5).task().run(scheduled.get(5));
+        verify(clientMock, times(2)).getPartitionsForTopic(topic, false);
+        assertEquals(scheduled.size(), 7);
+        impl.setState(HandlerState.State.Closed);
+        failedLookup.complete(Arrays.asList(partition));
+        assertTrue(impl.partitionsAutoUpdateFuture.isDone());
+    }
+
     @Test
     public void testReceiveAsyncCanBeCancelled() {
         // given
@@ -242,6 +525,89 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(consumer.getIncomingMessageSize(), 0);
     }
 
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testRedeliverGivesBackPermitsOfMessagesQueuedForListener() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        int numMessages = 3;
+        AtomicInteger listenedMessages = new AtomicInteger();
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Failover);
+        conf.setMessageListenerExecutor((message, runnable) -> runnable.run());
+        conf.setMessageListener((consumer, message) -> listenedMessages.incrementAndGet());
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+
+        ConsumerImpl<byte[]> partitionConsumer = mock(ConsumerImpl.class);
+        when(partitionConsumer.isValidConsumerEpoch(any())).thenReturn(true);
+
+        impl.internalPinnedExecutor.submit(() -> {
+            // Queue messages for the listener, as receiving them from a partition consumer does...
+            for (int i = 0; i < numMessages; i++) {
+                MessageImpl<byte[]> message = MessageImpl.create(topic, new MessageIdImpl(1, i, 0),
+                        new MessageMetadata(), Unpooled.wrappedBuffer(new byte[1]), Optional.empty(), null,
+                        Schema.BYTES, 0, false, 0);
+                impl.enqueueMessageAndCheckBatchReceive(new TopicMessageImpl<>(topic, message, partitionConsumer));
+            }
+            // ...while another thread requests a redelivery, whose task is queued before the listener drain
+            impl.redeliverUnacknowledgedMessages();
+            impl.tryTriggerListener();
+        }).get();
+        // The redelivery and the listener drain run on the pinned executor before this task
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+
+        // The redelivery discarded the messages, so each must give its permit back to the consumer that received it
+        assertEquals(listenedMessages.get(), 0);
+        verify(partitionConsumer, times(numMessages)).increaseAvailablePermits(any(MessageImpl.class));
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testSelectiveSeekGivesBackPermitsOfSkippedPartitionOnce() throws Exception {
+        String soughtTopic = "persistent://public/default/topic-partition-0";
+        String skippedTopic = "persistent://public/default/topic-partition-1";
+        int receiverQueueSize = 1;
+        AtomicInteger listenedMessages = new AtomicInteger();
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setMessageListenerExecutor((message, runnable) -> runnable.run());
+        conf.setMessageListener((consumer, message) -> listenedMessages.incrementAndGet());
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+
+        ClientCnx cnx = mock(ClientCnx.class);
+        ConnectionHandler connectionHandler = mock(ConnectionHandler.class);
+        when(connectionHandler.cnx()).thenReturn(cnx);
+        for (String topic : Arrays.asList(soughtTopic, skippedTopic)) {
+            ConsumerImpl<byte[]> partitionConsumer = mock(ConsumerImpl.class);
+            when(partitionConsumer.getConnectionHandler()).thenReturn(connectionHandler);
+            when(partitionConsumer.getCurrentReceiverQueueSize()).thenReturn(receiverQueueSize);
+            when(partitionConsumer.batchReceiveAsync()).thenReturn(new CompletableFuture<>());
+            impl.consumers.put(topic, partitionConsumer);
+        }
+        // Seeking a message of one partition skips the other, whose consumer neither seeks nor reconnects
+        TopicMessageIdImpl seekMessageId = new TopicMessageIdImpl(soughtTopic, new MessageIdImpl(1, 0, 0));
+        when(impl.consumers.get(soughtTopic).seekAsync(seekMessageId))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        ConsumerImpl<byte[]> skippedConsumer = impl.consumers.get(skippedTopic);
+
+        impl.internalPinnedExecutor.submit(() -> {
+            // Queue a message of the skipped partition for the listener, as receiving it from its consumer does
+            MessageImpl<byte[]> message = MessageImpl.create(skippedTopic, new MessageIdImpl(2, 0, 0),
+                    new MessageMetadata(), Unpooled.wrappedBuffer(new byte[1]), Optional.empty(), null,
+                    Schema.BYTES, 0, false, 0);
+            impl.enqueueMessageAndCheckBatchReceive(new TopicMessageImpl<>(skippedTopic, message, skippedConsumer));
+        }).get();
+        impl.seekAsync(seekMessageId).get();
+        // The receive tasks that the seek started run on the pinned executor before this task
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+
+        // The seek discarded the message and refilled the receiver queue of the skipped partition's consumer, which
+        // kept its connection: the refill covers the message's permit, so giving it back too would credit it twice
+        assertEquals(listenedMessages.get(), 0);
+        verify(skippedConsumer, never()).increaseAvailablePermits(any(MessageImpl.class));
+        verify(skippedConsumer).increaseAvailablePermits(cnx, receiverQueueSize);
+    }
+
     @Test
     public void testUnsubscribeAsyncInvalidTopicNameReturnsFailedFuture() {
         MultiTopicsConsumerImpl<byte[]> consumer = createMultiTopicsConsumer();
@@ -250,6 +616,171 @@ public class MultiTopicsConsumerImplTest {
         assertTrue(future.isCompletedExceptionally());
         CompletionException ex = expectThrows(CompletionException.class, future::join);
         assertTrue(ex.getCause() instanceof IllegalArgumentException);
+    }
+
+    // unsubscribeAsync() closes the child consumers in one pass over consumers.values(), but a
+    // topic subscription that is already in flight inserts its child consumer afterwards and nothing re-checks
+    // the state. The child is created and subscribed on the broker, but never unsubscribed or closed, and a
+    // later close() returns immediately because the parent is already Closed. The same race is reachable from
+    // PatternMultiTopicsConsumerImpl, whose topic recheck calls subscribeAsync() for every new topic.
+    @Test(timeOut = 30_000)
+    public void testUnsubscribeDoesNotLeaveChildOfInFlightSubscribeOpen() throws Exception {
+        String topic = "persistent://public/default/late-subscribe";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        CompletableFuture<PartitionedTopicMetadata> pendingMetadata = new CompletableFuture<>();
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean())).thenReturn(pendingMetadata);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        try {
+            // A subscription to a new topic is in flight: its metadata lookup has not completed yet
+            CompletableFuture<Void> subscribe = impl.subscribeAsync(topic, true);
+            // The application unsubscribes the consumer while the subscription is in flight
+            CompletableFuture<Void> unsubscribe = impl.unsubscribeAsync(false);
+            // The metadata lookup completes after the unsubscribe pass has visited consumers.values(): the
+            // in-flight subscription inserts its child into a consumer that is Closing or Closed
+            pendingMetadata.complete(new PartitionedTopicMetadata());
+
+            // Wait for both operations to complete, whatever the race handling does with them
+            settleIgnoringResult(subscribe);
+            settleIgnoringResult(unsubscribe);
+
+            // The late child must get the same treatment as the children the pass saw: it must be closed or
+            // unsubscribed, or never created. It must not be left Ready and open.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                ConsumerImpl<byte[]> child = impl.consumers.get(topic);
+                assertThat(child == null || child.getState() != HandlerState.State.Ready)
+                        .as("child consumers inserted after the unsubscribe pass must not be left open")
+                        .isTrue();
+            });
+        } finally {
+            // Best-effort cleanup, so that a failing run does not leak child consumers
+            for (ConsumerImpl<byte[]> child : impl.getConsumers()) {
+                try {
+                    child.closeAsync().get(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    // The unsubscribe arrives after the subscription has passed its state check and is only waiting for the lookup
+    // of the existing partitions: the children it inserts afterwards must be released by the unsubscribe.
+    @Test(timeOut = 30_000)
+    public void testUnsubscribeWaitsForChildrenOfInFlightSubscribe() throws Exception {
+        String topic = "persistent://public/default/late-partitions";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        conf.setAutoUpdatePartitions(false);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(2)));
+        CompletableFuture<GetTopicsResult> pendingPartitions = new CompletableFuture<>();
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getTopicsUnderNamespace(any(), any(), any(), any())).thenReturn(pendingPartitions);
+        when(clientMock.getLookup()).thenReturn(lookup);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        try {
+            CompletableFuture<Void> subscribe = impl.subscribeAsync(topic, false);
+            CompletableFuture<Void> unsubscribe = impl.unsubscribeAsync(false);
+            assertFalse(unsubscribe.isDone(), "unsubscribe must wait for the in-flight subscription to publish");
+
+            pendingPartitions.complete(new GetTopicsResult(
+                    Arrays.asList(topic + "-partition-0", topic + "-partition-1"), null, false, true));
+
+            settleIgnoringResult(subscribe);
+            settleIgnoringResult(unsubscribe);
+
+            assertEquals(impl.getState(), HandlerState.State.Closed);
+            assertThat(impl.getConsumers())
+                    .as("children published by the in-flight subscription must not be left open")
+                    .allSatisfy(child -> assertNotEquals(child.getState(), HandlerState.State.Ready));
+        } finally {
+            for (ConsumerImpl<byte[]> child : impl.getConsumers()) {
+                try {
+                    child.closeAsync().get(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    // The publication a topic subscribe registers must be completed on every path. If it is not, beginClosing() waits
+    // for it forever and close() never completes.
+    @Test(timeOut = 30_000)
+    public void testCloseCompletesAfterSubscribeFailedToLookupExistingPartitions() throws Exception {
+        String topic = "persistent://public/default/failed-partitions-lookup";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        conf.setAutoUpdatePartitions(false);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(2)));
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getTopicsUnderNamespace(any(), any(), any(), any()))
+                .thenReturn(FutureUtil.failedFuture(new PulsarClientException("lookup failed")));
+        when(clientMock.getLookup()).thenReturn(lookup);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        CompletableFuture<Void> subscribe = impl.subscribeAsync(topic, false);
+        assertThrows(ExecutionException.class, () -> subscribe.get(10, TimeUnit.SECONDS));
+
+        impl.closeAsync().get(10, TimeUnit.SECONDS);
+        assertEquals(impl.getState(), HandlerState.State.Closed);
+    }
+
+    @Test(timeOut = 30_000)
+    public void testCloseCompletesAfterSubscribeThrewWhileLookingUpExistingPartitions() throws Exception {
+        String topic = "persistent://public/default/throwing-partitions-lookup";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        conf.setAutoUpdatePartitions(false);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(2)));
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getTopicsUnderNamespace(any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("lookup threw"));
+        when(clientMock.getLookup()).thenReturn(lookup);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        CompletableFuture<Void> subscribe = impl.subscribeAsync(topic, false);
+        assertThrows(ExecutionException.class, () -> subscribe.get(10, TimeUnit.SECONDS));
+
+        impl.closeAsync().get(10, TimeUnit.SECONDS);
+        assertEquals(impl.getState(), HandlerState.State.Closed);
+    }
+
+    @Test(timeOut = 30_000)
+    public void testCloseCompletesAfterSubscribeToNonPartitionedTopic() throws Exception {
+        String topic = "persistent://public/default/non-partitioned";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        settleIgnoringResult(impl.subscribeAsync(topic, true));
+
+        impl.closeAsync().get(10, TimeUnit.SECONDS);
+        assertEquals(impl.getState(), HandlerState.State.Closed);
+    }
+
+    // A fix may complete either normally or exceptionally; the test asserts the fate of the child, not of the
+    // future, so a failed result is not a test failure here.
+    private static void settleIgnoringResult(CompletableFuture<?> future) throws Exception {
+        try {
+            future.get(10, TimeUnit.SECONDS);
+        } catch (ExecutionException ignored) {
+        }
     }
 
     @Test
@@ -301,6 +832,7 @@ public class MultiTopicsConsumerImplTest {
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(consumerConfData);
 
         impl.partitionedTopics.put(topicName, 2);
+        impl.topicsForPartitionUpdate.add(topicName);
         impl.allTopicPartitionsNumber.set(2);
 
         ConsumerImpl<byte[]> partitionConsumer0 = (ConsumerImpl<byte[]>) mock(ConsumerImpl.class);
@@ -332,6 +864,250 @@ public class MultiTopicsConsumerImplTest {
         assertTrue(impl.getUnAckedMessageTracker().remove(otherTopicMessageId));
         verify(partitionConsumer0).closeAsync();
         verify(partitionConsumer1).closeAsync();
+    }
+
+    @DataProvider
+    @SuppressWarnings("deprecation")
+    public static Object[][] invalidSeekPositions() {
+        return new Object[][] {
+                {Integer.valueOf(0)},
+                {new MultiMessageIdImpl(Collections.singletonMap("topic", MessageId.earliest))}
+        };
+    }
+
+    @Test(dataProvider = "invalidSeekPositions")
+    @SuppressWarnings("unchecked")
+    public void testSeekByFunctionRejectsInvalidPositionBeforeCleanup(Object invalidPosition) {
+        String validTopic = "persistent://public/default/topic-partition-0";
+        String invalidTopic = "persistent://public/default/topic-partition-1";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setAckTimeoutMillis(1000);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> validConsumer = addPartitionConsumer(impl, validTopic, null, 10);
+        ConsumerImpl<byte[]> invalidConsumer = addPartitionConsumer(impl, invalidTopic, null, 10);
+
+        impl.enqueueMessageAndCheckBatchReceive(
+                new TopicMessageImpl<>(validTopic, newMessage(validTopic, 1, 1, 0), validConsumer));
+        impl.enqueueMessageAndCheckBatchReceive(
+                new TopicMessageImpl<>(invalidTopic, newMessage(invalidTopic, 2, 1, 1), invalidConsumer));
+        TopicMessageIdImpl validUnacked = new TopicMessageIdImpl(validTopic, new MessageIdImpl(1, 0, 0));
+        TopicMessageIdImpl invalidUnacked = new TopicMessageIdImpl(invalidTopic, new MessageIdImpl(2, 0, 1));
+        impl.getUnAckedMessageTracker().add(validUnacked);
+        impl.getUnAckedMessageTracker().add(invalidUnacked);
+
+        CompletableFuture<Void> seek = impl.seekAsync(
+                topic -> topic.equals(validTopic) ? MessageId.earliest : invalidPosition);
+
+        CompletionException error = expectThrows(CompletionException.class, seek::join);
+        assertEquals(error.getCause().getMessage(), "Only support seek by messageId or timestamp");
+        verify(validConsumer, never()).seekAsync(any(Function.class));
+        verify(invalidConsumer, never()).seekAsync(any(Function.class));
+        assertEquals(impl.getTotalIncomingMessages(), 2);
+        assertEquals(impl.getIncomingMessageSize(), 2);
+        Message<byte[]> validQueued = impl.incomingMessages.poll();
+        Message<byte[]> invalidQueued = impl.incomingMessages.poll();
+        assertEquals(validQueued.getMessageId(), new MessageIdImpl(1, 1, 0));
+        assertEquals(invalidQueued.getMessageId(), new MessageIdImpl(2, 1, 1));
+        validQueued.release();
+        invalidQueued.release();
+        assertEquals(impl.getUnAckedMessageTracker().size(), 2);
+        assertTrue(impl.getUnAckedMessageTracker().remove(validUnacked));
+        assertTrue(impl.getUnAckedMessageTracker().remove(invalidUnacked));
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testRedeliverExpiredMessagesKeepsNextQueuedMessages() {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        TopicMessageIdImpl expiredId = new TopicMessageIdImpl(topic, new MessageIdImpl(1, 1, 0));
+        TopicMessageIdImpl nextId = new TopicMessageIdImpl(topic, new MessageIdImpl(1, 2, 0));
+        TopicMessageIdImpl lastId = new TopicMessageIdImpl(topic, new MessageIdImpl(1, 3, 0));
+
+        // The head of the queue is a message whose ack timeout expired, the messages behind it did not expire
+        impl.enqueueMessageAndCheckBatchReceive(
+                new TopicMessageImpl<>(topic, newMessage(topic, 1, 1, 0), partitionConsumer));
+        impl.enqueueMessageAndCheckBatchReceive(
+                new TopicMessageImpl<>(topic, newMessage(topic, 1, 2, 0), partitionConsumer));
+        impl.enqueueMessageAndCheckBatchReceive(
+                new TopicMessageImpl<>(topic, newMessage(topic, 1, 3, 0), partitionConsumer));
+        Set<MessageId> expiredIds = new HashSet<>(Collections.singleton(expiredId));
+
+        impl.redeliverUnacknowledgedMessages(expiredIds);
+
+        assertThat(impl.incomingMessages.toList())
+                .extracting(Message::getMessageId)
+                .as("messages that did not expire stay queued, in their order")
+                .containsExactly(nextId, lastId);
+        assertThat(impl.getTotalIncomingMessages()).as("number of queued messages").isEqualTo(2);
+        assertThat(impl.getIncomingMessageSize()).as("size of queued messages").isEqualTo(2);
+        assertThat(expiredIds).as("message ids to redeliver").containsExactly(expiredId);
+        ArgumentCaptor<Set<MessageId>> redelivered = ArgumentCaptor.forClass(Set.class);
+        verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
+        assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
+                .containsExactly(expiredId);
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testRedeliverChunkedMessageRequestsAllChunks() {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Shared);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        // The partition consumer that assembled the message knows the position of each chunk
+        MessageIdImpl[] chunkIds = {
+                new MessageIdImpl(1, 1, 0), new MessageIdImpl(1, 2, 0), new MessageIdImpl(1, 3, 0)};
+        ChunkMessageIdImpl chunkedId = new ChunkMessageIdImpl(chunkIds[0], chunkIds[2]);
+        partitionConsumer.unAckedChunkedMessageIdSequenceMap.put(chunkedId, chunkIds);
+        TopicMessageIdImpl plainId = new TopicMessageIdImpl(topic, new MessageIdImpl(1, 4, 0));
+
+        impl.redeliverUnacknowledgedMessages(
+                new HashSet<>(Arrays.asList(new TopicMessageIdImpl(topic, chunkedId), plainId)));
+
+        ArgumentCaptor<Set<MessageId>> redelivered = ArgumentCaptor.forClass(Set.class);
+        verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
+        assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
+                .containsExactlyInAnyOrder(chunkIds[0], chunkIds[1], chunkIds[2], plainId);
+        assertThat(partitionConsumer.unAckedChunkedMessageIdSequenceMap).doesNotContainKey(chunkedId);
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testRedeliverExpiredMessagesKeepsNextQueuedMessageOfSameBatch() {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        conf.setAckTimeoutMillis(1000);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        // The ack timeout expired for the first two messages in the queue. The message behind them is in the same
+        // entry as the second one, at another batch index, and the application did not receive it yet. It stays
+        // queued: removing it would move its first delivery behind the last message
+        MessageIdImpl expired = new MessageIdImpl(1, 1, 0);
+        MessageIdImpl expiredInBatch = new BatchMessageIdImpl(1, 2, 0, 0, 2, null);
+        MessageIdImpl nextInBatch = new BatchMessageIdImpl(1, 2, 0, 1, 2, null);
+        MessageIdImpl last = new MessageIdImpl(1, 3, 0);
+        for (MessageIdImpl messageId : Arrays.asList(expired, expiredInBatch, nextInBatch, last)) {
+            impl.enqueueMessageAndCheckBatchReceive(
+                    new TopicMessageImpl<>(topic, newMessage(topic, messageId), partitionConsumer));
+        }
+        TopicMessageIdImpl expiredId = new TopicMessageIdImpl(topic, expired);
+        TopicMessageIdImpl expiredInBatchId = new TopicMessageIdImpl(topic, expiredInBatch);
+
+        impl.redeliverUnacknowledgedMessages(new HashSet<>(Arrays.asList(expiredId, expiredInBatchId)));
+
+        assertThat(impl.incomingMessages.toList())
+                .extracting(Message::getMessageId)
+                .as("messages that the application did not receive yet stay queued, in their order")
+                .containsExactly(new TopicMessageIdImpl(topic, nextInBatch), new TopicMessageIdImpl(topic, last));
+        ArgumentCaptor<Set<MessageId>> redelivered = ArgumentCaptor.forClass(Set.class);
+        verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
+        assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
+                .containsExactlyInAnyOrder(expiredId, expiredInBatchId);
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testRedeliverExpiredMessagesRemovesNextQueuedMessageOfSameBatchReceivedBefore() {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        conf.setAckTimeoutMillis(1000);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        // The ack timeout expired for the first two messages in the queue. The message behind them is in the same
+        // entry as the second one, at another batch index. The application received it before and did not
+        // acknowledge it, so the queued one is a second copy, and the broker redelivers it with its entry
+        MessageIdImpl expired = new MessageIdImpl(1, 1, 0);
+        MessageIdImpl expiredInBatch = new BatchMessageIdImpl(1, 2, 0, 0, 2, null);
+        MessageIdImpl nextInBatch = new BatchMessageIdImpl(1, 2, 0, 1, 2, null);
+        MessageIdImpl last = new MessageIdImpl(1, 3, 0);
+        for (MessageIdImpl messageId : Arrays.asList(expired, expiredInBatch, nextInBatch, last)) {
+            impl.enqueueMessageAndCheckBatchReceive(
+                    new TopicMessageImpl<>(topic, newMessage(topic, messageId), partitionConsumer));
+        }
+        impl.getUnAckedMessageTracker().add(new TopicMessageIdImpl(topic, nextInBatch));
+        TopicMessageIdImpl expiredId = new TopicMessageIdImpl(topic, expired);
+        TopicMessageIdImpl expiredInBatchId = new TopicMessageIdImpl(topic, expiredInBatch);
+
+        impl.redeliverUnacknowledgedMessages(new HashSet<>(Arrays.asList(expiredId, expiredInBatchId)));
+
+        assertThat(impl.incomingMessages.toList())
+                .extracting(Message::getMessageId)
+                .as("only the message of an entry that is not redelivered stays queued")
+                .containsExactly(new TopicMessageIdImpl(topic, last));
+        ArgumentCaptor<Set<MessageId>> redelivered = ArgumentCaptor.forClass(Set.class);
+        verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
+        assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
+                .containsExactlyInAnyOrder(expiredId, expiredInBatchId);
+    }
+
+    @Test(timeOut = 10000)
+    public void testRedeliverExpiredMessagesKeepsNextQueuedMessageOfOtherTopic() {
+        String topic = "persistent://public/default/topic-partition-0";
+        String otherTopic = "persistent://public/default/other-topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        conf.setAckTimeoutMillis(1000);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        ConsumerImpl<byte[]> otherPartitionConsumer = addPartitionConsumer(impl, otherTopic, null, 10);
+        // The application received the message behind the expired one before and did not acknowledge it. It has the
+        // same ledger and entry as the expired one, but it is a message of another topic
+        MessageIdImpl expiredInBatch = new BatchMessageIdImpl(1, 2, 0, 0, 2, null);
+        MessageIdImpl sameEntryOfOtherTopic = new BatchMessageIdImpl(1, 2, 0, 1, 2, null);
+        impl.enqueueMessageAndCheckBatchReceive(
+                new TopicMessageImpl<>(topic, newMessage(topic, expiredInBatch), partitionConsumer));
+        impl.enqueueMessageAndCheckBatchReceive(new TopicMessageImpl<>(otherTopic,
+                newMessage(otherTopic, sameEntryOfOtherTopic), otherPartitionConsumer));
+        impl.getUnAckedMessageTracker().add(new TopicMessageIdImpl(otherTopic, sameEntryOfOtherTopic));
+
+        impl.redeliverUnacknowledgedMessages(
+                new HashSet<>(Arrays.asList(new TopicMessageIdImpl(topic, expiredInBatch))));
+
+        assertThat(impl.incomingMessages.toList())
+                .extracting(Message::getTopicName)
+                .as("topics of the messages that stay queued")
+                .containsExactly(otherTopic);
+    }
+
+    @Test(timeOut = 10000)
+    public void testRedeliverExpiredMessagesKeepsNextQueuedMessageOfNonPersistentTopic() {
+        String topic = "non-persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        conf.setAckTimeoutMillis(1000);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        // All messages of a non-persistent topic have the same ledger and entry, so the id that the tracker holds
+        // can be the id of an earlier message. The broker does not redeliver the message behind the expired one
+        MessageIdImpl expiredInBatch = new BatchMessageIdImpl(0, 0, 0, 0, 2, null);
+        MessageIdImpl nextInBatch = new BatchMessageIdImpl(0, 0, 0, 1, 2, null);
+        for (MessageIdImpl messageId : Arrays.asList(expiredInBatch, nextInBatch)) {
+            impl.enqueueMessageAndCheckBatchReceive(
+                    new TopicMessageImpl<>(topic, newMessage(topic, messageId), partitionConsumer));
+        }
+        impl.getUnAckedMessageTracker().add(new TopicMessageIdImpl(topic, nextInBatch));
+
+        impl.redeliverUnacknowledgedMessages(
+                new HashSet<>(Arrays.asList(new TopicMessageIdImpl(topic, expiredInBatch))));
+
+        assertThat(impl.incomingMessages.toList())
+                .extracting(Message::getMessageId)
+                .as("the message of a non-persistent topic that did not expire stays queued")
+                .containsExactly(new TopicMessageIdImpl(topic, nextInBatch));
     }
 
     @Test
@@ -366,6 +1142,184 @@ public class MultiTopicsConsumerImplTest {
         pendingAck.complete(null);
 
         assertEquals(impl.getUnAckedMessageTracker().size(), 1);
+    }
+
+    @Test(timeOut = 10000)
+    public void testBatchReceiveWaitingForMessagesResumesPausedConsumers() throws Exception {
+        String topic0 = "persistent://public/default/topic-partition-0";
+        String topic1 = "persistent://public/default/topic-partition-1";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setReceiverQueueSize(4);
+        // A batch takes a full receiver queue, and has no timeout to return fewer messages
+        conf.setBatchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(4).build());
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> consumer0 = addPartitionConsumer(impl, topic0, null, 4);
+        ConsumerImpl<byte[]> consumer1 = addPartitionConsumer(impl, topic1, null, 4);
+        List<CompletableFuture<?>> receives0 = recordReceives(consumer0);
+        List<CompletableFuture<?>> receives1 = recordReceives(consumer1);
+
+        // Before the application asks for a batch, partition 0 fills the queue, and partition 1 hands over 3 more
+        // messages: both are paused, with 7 messages in the queue
+        impl.receiveMessageFromConsumer(consumer0, true);
+        impl.receiveMessageFromConsumer(consumer1, true);
+        completeBatchReceive(receives0.get(0), topic0, 0, 4);
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        completeBatchReceive(receives1.get(0), topic1, 1, 3);
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        assertEquals(impl.incomingMessages.size(), 7);
+        assertEquals(receives0.size(), 1);
+        assertEquals(receives1.size(), 1);
+
+        // The first batch leaves 3 messages, more than half of the queue
+        assertEquals(impl.internalBatchReceiveAsync().get().size(), 4);
+        assertEquals(impl.incomingMessages.size(), 3);
+
+        // The second batch waits for a 4th message: the paused partitions must be asked for more
+        CompletableFuture<Messages<byte[]>> secondBatch = impl.internalBatchReceiveAsync();
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        assertFalse(secondBatch.isDone());
+        assertEquals(receives0.size(), 2);
+        completeBatchReceive(receives0.get(1), topic0, 0, 1);
+        assertEquals(secondBatch.get().size(), 4);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ConsumerImpl<byte[]> addPartitionConsumer(MultiTopicsConsumerImpl<byte[]> impl, String topic,
+                                                             ClientCnx cnx, int receiverQueueSize) {
+        ConnectionHandler connectionHandler = mock(ConnectionHandler.class);
+        when(connectionHandler.cnx()).thenReturn(cnx);
+        ConsumerImpl<byte[]> consumer = mock(ConsumerImpl.class);
+        consumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
+        when(consumer.getTopic()).thenReturn(topic);
+        when(consumer.getConnectionHandler()).thenReturn(connectionHandler);
+        when(consumer.getCurrentReceiverQueueSize()).thenReturn(receiverQueueSize);
+        when(consumer.batchReceiveAsync()).thenReturn(new CompletableFuture<>());
+        when(consumer.receiveAsync()).thenReturn(new CompletableFuture<>());
+        impl.consumers.put(topic, consumer);
+        return consumer;
+    }
+
+    private static MessageImpl<byte[]> newMessage(String topic, long ledgerId, long entryId, int partitionIndex) {
+        return newMessage(topic, new MessageIdImpl(ledgerId, entryId, partitionIndex));
+    }
+
+    private static MessageImpl<byte[]> newMessage(String topic, MessageIdImpl messageId) {
+        return MessageImpl.create(topic, messageId, new MessageMetadata(),
+                Unpooled.wrappedBuffer(new byte[1]), Optional.empty(), null, Schema.BYTES, 0, false, 0);
+    }
+
+    // Make each receive request of a partition consumer wait until the test completes it, and record it
+    private static List<CompletableFuture<?>> recordReceives(ConsumerImpl<byte[]> consumer) {
+        List<CompletableFuture<?>> receives = new CopyOnWriteArrayList<>();
+        when(consumer.receiveAsync()).thenAnswer(invocation -> {
+            CompletableFuture<Message<byte[]>> receive = new CompletableFuture<>();
+            receives.add(receive);
+            return receive;
+        });
+        when(consumer.batchReceiveAsync()).thenAnswer(invocation -> {
+            CompletableFuture<Messages<byte[]>> receive = new CompletableFuture<>();
+            receives.add(receive);
+            return receive;
+        });
+        return receives;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void completeBatchReceive(CompletableFuture<?> receive, String topic, int partitionIndex,
+                                             int numMessages) {
+        MessagesImpl<byte[]> messages = new MessagesImpl<>(-1, -1);
+        for (int i = 0; i < numMessages; i++) {
+            messages.add(newMessage(topic, partitionIndex, i, partitionIndex));
+        }
+        assertTrue(((CompletableFuture<Messages<byte[]>>) receive).complete(messages));
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testListenerDrainGivesBackPermitsAfterRedeliver() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        int numMessages = 3;
+        AtomicInteger queuedAtRedeliver = new AtomicInteger(-1);
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Failover);
+        // Run the listener inside the listener drain, so that it requests the redelivery while the drain still has
+        // queued messages
+        conf.setMessageListenerExecutor((message, runnable) -> runnable.run());
+        conf.setMessageListener((consumer, message) -> {
+            if (queuedAtRedeliver.get() < 0) {
+                queuedAtRedeliver.set(((ConsumerBase<byte[]>) consumer).getTotalIncomingMessages());
+                consumer.redeliverUnacknowledgedMessages();
+            }
+        });
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+
+        ConsumerImpl<byte[]> partitionConsumer = mock(ConsumerImpl.class);
+        when(partitionConsumer.isValidConsumerEpoch(any())).thenReturn(true);
+
+        // Queue messages received before the redelivery, then start the listener drain
+        impl.internalPinnedExecutor.submit(() -> {
+            for (int i = 0; i < numMessages; i++) {
+                MessageImpl<byte[]> message = MessageImpl.create(topic, new MessageIdImpl(1, i, 0),
+                        new MessageMetadata(), Unpooled.wrappedBuffer(new byte[1]), Optional.empty(), null,
+                        Schema.BYTES, 0, false, 0);
+                impl.enqueueMessageAndCheckBatchReceive(new TopicMessageImpl<>(topic, message, partitionConsumer));
+            }
+            impl.tryTriggerListener();
+        }).get();
+        // The drain runs on the pinned executor before this task
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+
+        assertEquals(queuedAtRedeliver.get(), numMessages - 1);
+        // Each drained message gave its permit back to the consumer that received it
+        verify(partitionConsumer, times(numMessages)).increaseAvailablePermits(any(MessageImpl.class));
+    }
+
+    @DataProvider
+    public static Object[][] hasListener() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 10000, dataProvider = "hasListener")
+    @SuppressWarnings("unchecked")
+    public void testOldEpochMessageFromSubConsumerGivesBackPermitOnce(boolean hasListener) throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Failover);
+        if (hasListener) {
+            conf.setMessageListener((consumer, message) -> { });
+        }
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+
+        ConsumerImpl<byte[]> partitionConsumer = mock(ConsumerImpl.class);
+        CompletableFuture<Messages<byte[]>> handedOver = new CompletableFuture<>();
+        when(partitionConsumer.batchReceiveAsync()).thenReturn(handedOver, new CompletableFuture<>());
+
+        // Hold the pinned executor, so that the hand-over of a message received before the redelivery is queued
+        // ahead of the redelivery task and runs after the epoch bump
+        CountDownLatch release = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        impl.receiveMessageFromConsumer(partitionConsumer, true);
+        MessagesImpl<byte[]> messages = new MessagesImpl<>(-1, -1);
+        messages.add(MessageImpl.create(topic, new MessageIdImpl(1, 0, 0), new MessageMetadata(),
+                Unpooled.wrappedBuffer(new byte[1]), Optional.empty(), null, Schema.BYTES, 0, false, 0));
+        handedOver.complete(messages);
+        impl.redeliverUnacknowledgedMessages();
+        release.countDown();
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+
+        // The hand-over dropped the message. Without a listener, the partition consumer already gave its permit back
+        // when it handed the message over.
+        verify(partitionConsumer, times(hasListener ? 1 : 0)).increaseAvailablePermits(nullable(ClientCnx.class));
     }
 
 }

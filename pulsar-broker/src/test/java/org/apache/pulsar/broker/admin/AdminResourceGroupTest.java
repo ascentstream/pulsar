@@ -90,7 +90,7 @@ public class AdminResourceGroupTest extends BrokerTestBase {
             assertEquals(rg.resourceGroupName, resourceGroupName);
         });
 
-        assertThrows(PulsarAdminException.PreconditionFailedException.class, () -> {
+        assertThrows(PulsarAdminException.ConflictException.class, () -> {
             admin.resourcegroups().deleteResourceGroup(resourceGroupName);
         });
 
@@ -139,10 +139,10 @@ public class AdminResourceGroupTest extends BrokerTestBase {
             assertEquals(rg.resourceGroupName, topicResourceGroupName);
         });
 
-        assertThrows(PulsarAdminException.PreconditionFailedException.class, () -> {
+        assertThrows(PulsarAdminException.ConflictException.class, () -> {
             admin.resourcegroups().deleteResourceGroup(topicResourceGroupName);
         });
-        assertThrows(PulsarAdminException.PreconditionFailedException.class, () -> {
+        assertThrows(PulsarAdminException.ConflictException.class, () -> {
             admin.resourcegroups().deleteResourceGroup(namespaceResourceGroupName);
         });
 

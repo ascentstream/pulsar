@@ -40,6 +40,7 @@ import org.apache.bookkeeper.client.api.DigestType;
 import org.apache.bookkeeper.util.BookKeeperConstants;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.authorization.PulsarAuthorizationProvider;
+import org.apache.pulsar.broker.tls.TlsFactorySupport;
 import org.apache.pulsar.common.configuration.Category;
 import org.apache.pulsar.common.configuration.FieldContext;
 import org.apache.pulsar.common.configuration.PulsarConfiguration;
@@ -51,6 +52,7 @@ import org.apache.pulsar.common.policies.data.SchemaCompatibilityStrategy;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.sasl.SaslConstants;
+import org.apache.pulsar.common.tls.TlsClientAuthMode;
 import org.apache.pulsar.common.topics.TopicsPattern;
 import org.apache.pulsar.common.util.DefaultPulsarSslFactory;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
@@ -65,6 +67,7 @@ import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 @ToString
 public class ServiceConfiguration implements PulsarConfiguration {
 
+    public static final int DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS = 60;
     @Category
     private static final String CATEGORY_SERVER = "Server";
     @Category
@@ -374,9 +377,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean delayedDeliveryEnabled = true;
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
-            Class name of the factory that implements the delayed deliver tracker.
-            If value is "org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory", \
-            will create bucket based delayed message index tracker.
+            Class name of the delayed delivery tracker factory.
+            The org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory uses buckets
+            only for durable subscriptions. Non-durable subscriptions keep the entire delayed message
+            index in memory, so a large backlog can increase broker heap usage.
             """)
     private String delayedDeliveryTrackerFactoryClassName = "org.apache.pulsar.broker.delayed"
             + ".InMemoryDelayedDeliveryTrackerFactory";
@@ -541,12 +545,16 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         category = CATEGORY_SERVER,
         dynamic = true,
-        doc = "Flag to skip broker shutdown when broker handles Out of memory error"
+        doc = "Flag to skip broker shutdown when broker handles Out of memory error."
+                + " The flag does not stop the JVM exit of -Dpulsar.allocator.exit_on_oom=true, which bin/pulsar"
+                + " sets. To keep the broker running after such an error, also add"
+                + " -Dpulsar.allocator.exit_on_oom=false to PULSAR_EXTRA_OPTS."
     )
     private boolean skipBrokerShutdownOnOOM = false;
 
     @FieldContext(
             category = CATEGORY_SERVER,
+            dynamic = true,
             doc = "Amount of seconds to timeout when loading a topic. In situations with many geo-replicated clusters, "
                     + "this may need raised."
     )
@@ -561,7 +569,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "unloaded and the reconnected reader stops making progress), this bounds the wait: the broker "
                     + "fails the initialization, closes the stuck reader and clears the cached state so that loading "
                     + "the namespace's topics can be retried with a fresh reader instead of hanging until the broker "
-                    + "is restarted. Set to 0 or a negative value to disable the timeout (not recommended)."
+                    + "is restarted. The same timeout bounds how long a topic policy update, or a topic deletion "
+                    + "that deletes the topic's policies, waits for the reader to read its event back: when it "
+                    + "expires, the operation fails and the broker replaces the stalled reader. The event that the "
+                    + "operation wrote is not rolled back; it takes effect once the replacement reader has read it. "
+                    + "Set to 0 or a negative value to disable the timeout (not recommended)."
     )
     private long topicPoliciesCacheInitTimeoutSeconds = 60;
 
@@ -836,7 +848,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             doc = "Enable subscription message redelivery tracker to send redelivery "
                     + "count to consumer (default is enabled)"
         )
-    private boolean subscriptionRedeliveryTrackerEnabled = true;
+    private volatile boolean subscriptionRedeliveryTrackerEnabled = true;
     @FieldContext(
         category = CATEGORY_POLICIES,
         doc = "How frequently to proactively check and purge expired subscription"
@@ -1223,7 +1235,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             category = CATEGORY_POLICIES,
             doc = "Apply dispatch rate limiting on batch message instead individual "
                     + "messages with in batch message. (Default is disabled)")
-        private boolean dispatchThrottlingOnBatchMessageEnabled = false;
+        private volatile boolean dispatchThrottlingOnBatchMessageEnabled = false;
 
     @FieldContext(
         dynamic = true,
@@ -1274,6 +1286,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             dynamic = true,
+            minValue = 1,
             category = CATEGORY_POLICIES,
             doc = "Interval (in seconds) for ResourceGroupService periodic tasks while resource groups are actively "
                     + "attached to tenants or namespaces. Periodic tasks start automatically when the first attachment "
@@ -1282,21 +1295,21 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "this interval also controls how frequently, usage reports are published for cross-broker "
                     + "coordination. Dynamic changes take effect at runtime and reschedule any running tasks."
     )
-    private int resourceUsageTransportPublishIntervalInSecs = 60;
+    private int resourceUsageTransportPublishIntervalInSecs = DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
 
     @FieldContext(
-            dynamic = false,
+            dynamic = true,
             category = CATEGORY_POLICIES,
             doc = "Enables evaluating subscription pattern on broker side."
     )
-    private boolean enableBrokerSideSubscriptionPatternEvaluation = true;
+    private volatile boolean enableBrokerSideSubscriptionPatternEvaluation = true;
 
     @FieldContext(
-            dynamic = false,
+            dynamic = true,
             category = CATEGORY_POLICIES,
             doc = "Max length of subscription pattern"
     )
-    private int subscriptionPatternMaxLength = 50;
+    private volatile int subscriptionPatternMaxLength = 50;
 
     @FieldContext(
             dynamic = true,
@@ -1338,7 +1351,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             category = CATEGORY_SERVER,
             doc = "Dispatch messages and execute broker side filters in a per-subscription thread"
     )
-    private boolean dispatcherDispatchMessagesInSubscriptionThread = true;
+    private boolean dispatcherDispatchMessagesInSubscriptionThread = false;
 
     @FieldContext(
         dynamic = false,
@@ -1356,7 +1369,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         category = CATEGORY_SERVER,
         doc = "Max size in bytes of entries to read from bookkeeper. By default it is 5MB."
     )
-    private int dispatcherMaxReadSizeBytes = 5 * 1024 * 1024;
+    private volatile int dispatcherMaxReadSizeBytes = 5 * 1024 * 1024;
 
     @FieldContext(
         dynamic = true,
@@ -1421,7 +1434,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
          category = CATEGORY_SERVER,
          doc = "Precise dispatcher flow control according to history message number of each entry"
     )
-    private boolean preciseDispatcherFlowControl = false;
+    private volatile boolean preciseDispatcherFlowControl = false;
 
     @FieldContext(
          dynamic = true,
@@ -1444,7 +1457,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             dynamic = true,
             doc = "Whether allow topic level entry filters policies overrides broker configuration."
     )
-    private boolean allowOverrideEntryFilters = false;
+    private volatile boolean allowOverrideEntryFilters = false;
 
     @FieldContext(
         dynamic = true,
@@ -1592,6 +1605,15 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int maxMessageSize = Commands.DEFAULT_MAX_MESSAGE_SIZE;
 
     @FieldContext(
+        category = CATEGORY_SERVER,
+        doc = "Max uncompressed size of a message payload that the broker decompresses, for example when returning"
+            + " messages through the admin API or when compacting a topic. A compressed message whose uncompressed"
+            + " size is larger is rejected. The limit is never lower than maxMessageSize: a lower value is raised to"
+            + " it, so a message the broker accepts is not rejected because of this setting. Setting this to 0 or a"
+            + " negative value disables the limit.")
+    private int maxMessageUncompressedSize = Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE;
+
+    @FieldContext(
             category = CATEGORY_SERVER,
         doc = "Enable tracking of replicated subscriptions state across clusters.")
     private boolean enableReplicatedSubscriptions = true;
@@ -1626,8 +1648,18 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " but broker have not send response to client, usually waiting to write to bookies.\n\n"
             + " It's shared across all the topics running in the same broker.\n\n"
             + " Use -1 to disable the memory limitation. Default is 1/2 of direct memory.\n\n")
-    private int maxMessagePublishBufferSizeInMB = Math.max(64,
+    private volatile int maxMessagePublishBufferSizeInMB = Math.max(64,
         (int) (DirectMemoryUtils.jvmMaxDirectMemory() / 2 / (1024 * 1024)));
+
+    public enum RequestFrameMemoryMode {
+        DISABLED, TRACKING, ENABLED
+    }
+
+    @FieldContext(category = CATEGORY_SERVER, doc = "Plaintext request allocator memory accounting. TRACKING "
+            + "samples pinned and reserved bytes. ENABLED also pauses socket reads under global memory pressure "
+            + "when maxMessagePublishBufferSizeInMB is positive and at most 60% of Netty's direct memory limit. "
+            + "Changing mode requires a broker restart.")
+    private RequestFrameMemoryMode inProgressRequestFrameMemoryLimitEnabled = RequestFrameMemoryMode.DISABLED;
 
     @FieldContext(category = CATEGORY_SERVER, doc = "Whether to recover cursors lazily when trying to recover a "
             + "managed ledger backing a persistent topic. It can improve write availability of topics.\n"
@@ -1733,6 +1765,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean strictTopicNameEnabled = false;
 
     @FieldContext(
+            dynamic = true,
             category = CATEGORY_SERVER,
             doc = "The regular expression implementation to use for topic pattern matching. \n"
                     + "RE2J_WITH_JDK_FALLBACK is the default. It uses the RE2J implementation and falls back to "
@@ -1743,7 +1776,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "Bad or malicious regex patterns requiring extensive backtracing could cause high resource usage "
                     + "with RE2J_WITH_JDK_FALLBACK or JDK implementations."
     )
-    private TopicsPattern.RegexImplementation topicsPatternRegexImplementation =
+    private volatile TopicsPattern.RegexImplementation topicsPatternRegexImplementation =
             TopicsPattern.RegexImplementation.RE2J_WITH_JDK_FALLBACK;
 
     @FieldContext(
@@ -1765,7 +1798,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + " topic policies after the namespace's topic-policy cache finishes its initial load. Topics load"
                     + " and apply their own policies when they are loaded, so this broadcast is normally redundant; it"
                     + " is only needed for custom plugins that register TopicPolicyListeners and depend on it for"
-                    + " backwards compatibility. Disabled by default.")
+                    + " backwards compatibility. Disabled by default. Whatever this setting says, the listeners of a"
+                    + " namespace are re-notified once when the broker, while it serves the namespace, has closed the"
+                    + " namespace's __change_events reader and reads the topic again with a new one, for example"
+                    + " after the reader stopped delivering (see topicPoliciesCacheInitTimeoutSeconds), because the"
+                    + " topics that are already loaded missed the events that no reader delivered.")
     private boolean topicPolicyListenerReplayEnabled = false;
 
     @FieldContext(
@@ -1855,9 +1892,32 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private Set<String> tlsCiphers = new TreeSet<>();
     @FieldContext(
         category = CATEGORY_TLS,
-        doc = "Specify whether Client certificates are required for TLS Reject.\n"
-            + "the Connection if the Client Certificate is not trusted")
+        deprecated = true,
+        doc = "Deprecated: use tlsClientAuthMode=REQUIRE instead. Whether a trusted client certificate "
+            + "is required; the connection is rejected if the client certificate is missing or not "
+            + "trusted. Setting it to true together with tlsClientAuthMode=NONE or OPTIONAL is a "
+            + "configuration error."
+    )
+    @Deprecated
     private boolean tlsRequireTrustedClientCertOnConnect = false;
+    @FieldContext(
+        category = CATEGORY_TLS,
+        doc = "Whether the TLS listeners ask connecting clients for a certificate (TLS client "
+            + "authentication): NONE does not request one, OPTIONAL requests one and accepts a "
+            + "connection without it (a presented certificate must be trusted), REQUIRE requires a "
+            + "trusted certificate.\n\n"
+            + "When unset, it is REQUIRE if the deprecated tlsRequireTrustedClientCertOnConnect is "
+            + "true, OPTIONAL if authentication is enabled with AuthenticationProviderTls among the "
+            + "authenticationProviders, and NONE otherwise. A custom authentication provider that reads "
+            + "the client certificate needs OPTIONAL or REQUIRE. Setting NONE while "
+            + "AuthenticationProviderTls is enabled is a configuration error.\n\n"
+            + "Requesting a certificate sends every client the names of all CAs in "
+            + "tlsTrustCertsFilePath or tlsTrustStore, or of the JVM default trust store when neither is "
+            + "set. With a large trust store, the TLS 1.3 handshake then spans several TLS records, which "
+            + "some clients fail to handle, so the trust store should hold only the CAs that issue client "
+            + "certificates."
+    )
+    private TlsClientAuthMode tlsClientAuthMode = null;
     @FieldContext(
             category = CATEGORY_TLS,
             doc = "SSL Factory Plugin class to provide SSLEngine and SSLContext objects. The default "
@@ -1923,8 +1983,12 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         category = CATEGORY_AUTHORIZATION,
         doc = "If this flag is set then the broker authenticates the original Auth data"
-            + " else it just accepts the originalPrincipal and authorizes it (if required)")
-    private boolean authenticateOriginalAuthData = false;
+            + " else it just accepts the originalPrincipal and authorizes it (if required)."
+            + " Set false for TLS client-certificate authentication through a proxy, since the broker"
+            + " receives the proxy certificate rather than the client certificate."
+            + " Also set false for SASL authentication through a proxy, since the client-proxy handshake"
+            + " cannot be replayed as a separate client-broker handshake.")
+    private boolean authenticateOriginalAuthData = true;
 
     @FieldContext(
         category = CATEGORY_AUTHORIZATION,
@@ -2302,8 +2366,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int managedLedgerCacheSizeMB = Math.max(64,
             (int) (DirectMemoryUtils.jvmMaxDirectMemory() / 5 / (1024 * 1024)));
 
-    @FieldContext(category = CATEGORY_STORAGE_ML, doc = "Whether we should make a copy of the entry payloads when "
-            + "inserting in cache")
+    @FieldContext(category = CATEGORY_STORAGE_ML, dynamic = true,
+        doc = "Whether we should make a copy of the entry payloads when "
+            + "inserting in cache. Dynamic updates apply to subsequent cache insertions; existing cached entries "
+            + "keep their original buffers and are not cleared.")
     private boolean managedLedgerCacheCopyEntries = false;
 
     @FieldContext(category = CATEGORY_STORAGE_ML, doc = "Maximum buffer size for bytes read from storage."
@@ -2908,8 +2974,8 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
             dynamic = true,
             category = CATEGORY_LOAD_BALANCER,
-            doc = "For each uniform balanced unload, the maximum number of bundles that can be unloaded."
-                    + " The default value is -1, which means no limit"
+            doc = "In each shedding round of UniformLoadShedder or AvgShedder, the maximum number of bundles"
+                    + " that can be unloaded. The default value is -1, which means no limit"
     )
     private int maxUnloadBundleNumPerShedding = -1;
 
@@ -3531,10 +3597,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean authenticateMetricsEndpoint = false;
     @FieldContext(
         category = CATEGORY_METRICS,
+        dynamic = true,
         doc = "If true, export topic level metrics otherwise namespace level"
     )
 
-    private boolean exposeTopicLevelMetricsInPrometheus = true;
+    private volatile boolean exposeTopicLevelMetricsInPrometheus = true;
 
     @FieldContext(
             doc = "Enable shadow topic creation, loading and replication. Requires a broker restart."
@@ -3549,24 +3616,28 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean metricsBufferResponse = false;
     @FieldContext(
         category = CATEGORY_METRICS,
+        dynamic = true,
         doc = "If true, export consumer level metrics otherwise namespace level"
     )
-    private boolean exposeConsumerLevelMetricsInPrometheus = false;
+    private volatile boolean exposeConsumerLevelMetricsInPrometheus = false;
     @FieldContext(
             category = CATEGORY_METRICS,
+            dynamic = true,
             doc = "If true, export producer level metrics otherwise namespace level"
     )
-    private boolean exposeProducerLevelMetricsInPrometheus = false;
+    private volatile boolean exposeProducerLevelMetricsInPrometheus = false;
     @FieldContext(
             category = CATEGORY_METRICS,
+            dynamic = true,
             doc = "If true, export managed ledger metrics (aggregated by namespace)"
     )
-    private boolean exposeManagedLedgerMetricsInPrometheus = true;
+    private volatile boolean exposeManagedLedgerMetricsInPrometheus = true;
     @FieldContext(
             category = CATEGORY_METRICS,
+            dynamic = true,
             doc = "If true, export managed cursor metrics"
     )
-    private boolean exposeManagedCursorMetricsInPrometheus = false;
+    private volatile boolean exposeManagedCursorMetricsInPrometheus = false;
     @FieldContext(
             category = CATEGORY_METRICS,
             doc = "Classname of Pluggable JVM GC metrics logger that can log GC specific metrics")
@@ -3574,11 +3645,12 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
         category = CATEGORY_METRICS,
+        dynamic = true,
         doc = "Enable expose the precise backlog stats.\n"
                 + " Set false to use published counter and consumed counter to calculate,\n"
                 + " this would be more efficient but may be inaccurate. Default is false."
     )
-    private boolean exposePreciseBacklogInPrometheus = false;
+    private volatile boolean exposePreciseBacklogInPrometheus = false;
 
     @FieldContext(
         category = CATEGORY_METRICS,
@@ -3590,10 +3662,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             category = CATEGORY_METRICS,
+            dynamic = true,
             doc = "Enable expose the backlog size for each subscription when generating stats.\n"
                     + " Locking is used for fetching the status so default to false."
     )
-    private boolean exposeSubscriptionBacklogSizeInPrometheus = false;
+    private volatile boolean exposeSubscriptionBacklogSizeInPrometheus = false;
 
     @FieldContext(
             category = CATEGORY_METRICS,
@@ -4206,6 +4279,17 @@ public class ServiceConfiguration implements PulsarConfiguration {
         return TopicType.PARTITIONED.equals(allowAutoTopicCreationType);
     }
 
+    /**
+     * Returns the max uncompressed size of a message payload that the broker decompresses: the configured value, but
+     * never lower than {@link #getMaxMessageSize()}. A value less than or equal to 0 means no limit.
+     */
+    public int getMaxMessageUncompressedSize() {
+        if (maxMessageUncompressedSize <= 0) {
+            return maxMessageUncompressedSize;
+        }
+        return Math.max(maxMessageUncompressedSize, maxMessageSize);
+    }
+
     public int getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds() {
         if (brokerDeleteInactiveTopicsMaxInactiveDurationSeconds == null) {
             return brokerDeleteInactiveTopicsFrequencySeconds;
@@ -4275,5 +4359,34 @@ public class ServiceConfiguration implements PulsarConfiguration {
         None,
         MetadataStoreToSystemTopicSyncer,
         SystemTopicToMetadataStoreSyncer;
+    }
+
+    /**
+     * The effective TLS client-auth mode of the TLS listeners, resolved from {@code tlsClientAuthMode}, the
+     * deprecated {@code tlsRequireTrustedClientCertOnConnect} and the authentication settings; see
+     * {@link TlsFactorySupport#resolveClientAuthMode}.
+     *
+     * @return the effective mode
+     * @throws IllegalArgumentException if the settings conflict
+     */
+    @SuppressWarnings("deprecation")
+    public TlsClientAuthMode resolveTlsClientAuthMode() {
+        return TlsFactorySupport.resolveClientAuthMode(tlsClientAuthMode, tlsRequireTrustedClientCertOnConnect,
+                authenticationEnabled, authenticationProviders);
+    }
+
+    /**
+     * Resolve the effective TLS client-auth mode like {@link #resolveTlsClientAuthMode()} and log it with where it
+     * came from; see {@link TlsFactorySupport#logClientAuthMode}. Called once when a component with a TLS listener
+     * starts.
+     *
+     * @param component the component name for the log
+     * @return the effective mode
+     * @throws IllegalArgumentException if the settings conflict
+     */
+    @SuppressWarnings("deprecation")
+    public TlsClientAuthMode logTlsClientAuthMode(String component) {
+        return TlsFactorySupport.logClientAuthMode(component, tlsClientAuthMode, tlsRequireTrustedClientCertOnConnect,
+                authenticationEnabled, authenticationProviders);
     }
 }

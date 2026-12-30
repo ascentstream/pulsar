@@ -64,6 +64,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     private final Map<Integer, ProducerImpl<T>> producers = new ConcurrentHashMap<>();
     private final MessageRouter routerPolicy;
     private final PartitionedTopicProducerStatsRecorderImpl stats;
+    private final ProducerInterceptors internalProducerInterceptors;
     private TopicMetadata topicMetadata;
     private final int firstPartitionIndex;
     private String overrideProducerName;
@@ -79,6 +80,9 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         super(client, topic, conf, producerCreatedFuture, schema, interceptors);
         this.topicMetadata = new TopicMetadataImpl(numPartitions);
         this.routerPolicy = getMessageRouter();
+        this.internalProducerInterceptors = interceptors != null
+                ? createInternalProducerInterceptors(interceptors)
+                : null;
         stats = client.getConfiguration().getStatsIntervalSeconds() > 0
                 ? new PartitionedTopicProducerStatsRecorderImpl()
                 : null;
@@ -121,9 +125,15 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         // start track and auto subscribe partition increasement
         if (conf.isAutoUpdatePartitions()) {
             topicsPartitionChangedListener = new TopicsPartitionChangedListener();
-            partitionsAutoUpdateTimeout = client.timer()
+            Timeout timeout = client.timer()
                 .newTimeout(partitionsAutoUpdateTimerTask,
                         conf.getAutoUpdatePartitionsIntervalSeconds(), TimeUnit.SECONDS);
+            partitionsAutoUpdateTimeout = timeout;
+            // The creation can end inside start(), before there is a timer for closeAsync() to cancel.
+            // closeAsync() sets the state before it reads the timer, so one of the two always cancels it.
+            if (isTerminalState()) {
+                timeout.cancel();
+            }
         }
     }
 
@@ -211,7 +221,14 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
             return Optional.of(overrideProducerName);
         }).thenApply(name -> {
             for (int i = 1; i < indexList.size(); i++) {
-                createProducer(indexList.get(i), name).producerCreatedFuture().handle((prod, createException) -> {
+                final int partitionIndex = indexList.get(i);
+                final ProducerImpl<T> producer = createProducer(partitionIndex, name);
+                if (closeIfClosedConcurrently(partitionIndex, producer)) {
+                    producerCreatedFuture().completeExceptionally(
+                            new PulsarClientException.AlreadyClosedException("Producer already closed"));
+                    break;
+                }
+                producer.producerCreatedFuture().handle((prod, createException) -> {
                     afterCreatingProducer.accept(false, createException);
                     return null;
                 });
@@ -228,8 +245,28 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         return producers.computeIfAbsent(partitionIndex, (idx) -> {
             String partitionName = TopicName.get(topic).getPartition(idx).toString();
             return client.newProducerImpl(partitionName, idx,
-                    conf, schema, interceptors, new CompletableFuture<>(), overrideProducerName);
+                    conf, schema, internalProducerInterceptors, new CompletableFuture<>(), overrideProducerName);
         });
+    }
+
+    /**
+     * closeAsync() closes the producers that are in the map when it iterates, so a producer that is added after
+     * that would be left open. Call this after adding a producer: when the partitioned producer is closing or
+     * closed, the producer is closed. It stays in the map: closeAsync() sizes its counter with the map size, so
+     * removing it could leave the future returned by closeAsync() pending, and closing a producer twice is harmless.
+     *
+     * @return true if the partitioned producer is closing or closed, and the producer was closed
+     */
+    private boolean closeIfClosedConcurrently(int partitionIndex, ProducerImpl<T> producer) {
+        final State currentState = getState();
+        if (currentState != State.Closing && currentState != State.Closed) {
+            return false;
+        }
+        producer.closeAsync().exceptionally(e -> {
+            log.error("[{}] Could not close internal producer. partitionIndex: {}", topic, partitionIndex, e);
+            return null;
+        });
+        return true;
     }
 
     @Override
@@ -343,6 +380,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                         closeFail.compareAndSet(null, ex);
                     }
                     if (completed.decrementAndGet() == 0) {
+                        closeInterceptors();
                         if (closeFail.get() == null) {
                             setState(State.Closed);
                             closeFuture.complete(null);
@@ -425,9 +463,23 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                                     int partitionIndex = TopicName.getPartitionIndex(partitionName);
                                     return producers.computeIfAbsent(partitionIndex, (idx) -> new ProducerImpl<>(
                                             client, partitionName, conf, new CompletableFuture<>(),
-                                            idx, schema, interceptors,
+                                            idx, schema, internalProducerInterceptors,
                                             Optional.ofNullable(overrideProducerName))).producerCreatedFuture();
                                 }).collect(Collectors.toList());
+
+                        // closeAsync() may have iterated the producers before the new ones were added
+                        final State currentState = getState();
+                        if (currentState == State.Closing || currentState == State.Closed) {
+                            IntStream.range(oldPartitionNumber, currentPartitionNumber).forEach(i -> {
+                                final ProducerImpl<T> producer = producers.get(i);
+                                if (producer != null) {
+                                    closeIfClosedConcurrently(i, producer);
+                                }
+                            });
+                            future.completeExceptionally(
+                                    new PulsarClientException.AlreadyClosedException("Producer already closed"));
+                            return future;
+                        }
 
                         FutureUtil.waitForAll(futureList)
                                 .thenAccept(finalFuture -> {
@@ -469,6 +521,31 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         }
     }
 
+    private ProducerInterceptors createInternalProducerInterceptors(ProducerInterceptors interceptors) {
+        return new ProducerInterceptors(Collections.emptyList()) {
+            @Override
+            public Message beforeSend(Producer producer, Message message) {
+                return interceptors.beforeSend(producer, message);
+            }
+
+            @Override
+            public void onSendAcknowledgement(Producer producer, Message message, MessageId msgId,
+                                              Throwable exception) {
+                interceptors.onSendAcknowledgement(producer, message, msgId, exception);
+            }
+
+            @Override
+            public void onPartitionsChange(String topicName, int partitions) {
+                // do nothing
+            }
+
+            @Override
+            public void close() {
+                // do nothing
+            }
+        };
+    }
+
     private TimerTask partitionsAutoUpdateTimerTask = new TimerTask() {
         @Override
         public void run(Timeout timeout) throws Exception {
@@ -490,10 +567,12 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                 log.warn("Encountered error in partition auto update timer task for partition producer."
                         + " Another task will be scheduled.", th);
             } finally {
-                // schedule the next re-check task
-                partitionsAutoUpdateTimeout = client.timer()
-                        .newTimeout(partitionsAutoUpdateTimerTask,
-                                conf.getAutoUpdatePartitionsIntervalSeconds(), TimeUnit.SECONDS);
+                // schedule the next re-check task while the producer is alive
+                if (!isTerminalState()) {
+                    partitionsAutoUpdateTimeout = client.timer()
+                            .newTimeout(partitionsAutoUpdateTimerTask,
+                                    conf.getAutoUpdatePartitionsIntervalSeconds(), TimeUnit.SECONDS);
+                }
             }
         }
     };

@@ -428,6 +428,9 @@ public interface ManagedCursor {
     /**
      * Asynchronous mark delete.
      *
+     * <p>The properties of the cursor are replaced with an empty map. To keep the existing properties, use
+     * {@link #asyncMarkDelete(Position, Map, MarkDeleteCallback, Object)} with {@code null} properties.
+     *
      * @see #markDelete(Position)
      * @param position
      *            the last position that have been successfully consumed
@@ -445,7 +448,8 @@ public interface ManagedCursor {
      * @param position
      *            the last position that have been successfully consumed
      * @param properties
-     *            additional user-defined properties that can be associated with a particular cursor position
+     *            additional user-defined properties that can be associated with a particular cursor position;
+     *            {@code null} keeps the existing properties of the cursor
      * @param callback
      *            callback object
      * @param ctx
@@ -535,6 +539,11 @@ public interface ManagedCursor {
      * @return the mark deleted position
      */
     Position getMarkDeletedPosition();
+
+    /** Local Unix time in milliseconds of the latest forward mark-delete movement, or zero if unobserved. */
+    default long getLastMarkDeleteAdvancedAt() {
+        return 0;
+    }
 
     /**
      * Get the persistent newest mark deleted position on this cursor.
@@ -805,7 +814,7 @@ public interface ManagedCursor {
     /**
      * Get the first position.
      *
-     * @return the first position
+     * @return the first position, or {@code null} if the managed ledger has no data ledgers
      */
     Position getFirstPosition();
 

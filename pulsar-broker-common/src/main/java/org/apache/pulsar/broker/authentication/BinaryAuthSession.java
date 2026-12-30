@@ -26,6 +26,7 @@ import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.common.api.AuthData;
+import org.apache.pulsar.common.naming.Constants;
 
 /**
  * Represents a per-connection authentication session for a client using the broker's binary protocol.
@@ -154,7 +155,8 @@ public class BinaryAuthSession {
                 log.debug("[{}] Authenticate role : {}", context.getRemoteAddress(), role);
             }
 
-            if (connect.hasOriginalPrincipal() && context.isAuthenticateOriginalAuthData()) {
+            if (connect.hasOriginalPrincipal() && context.isAuthenticateOriginalAuthData()
+                    && !Constants.WEBSOCKET_DUMMY_ORIGINAL_PRINCIPLE.equals(connect.getOriginalPrincipal())) {
                 // Flow:
                 // 1. Initialize original authentication.
                 // 2. Authenticate the proxy's authentication data.
@@ -173,25 +175,29 @@ public class BinaryAuthSession {
                  * if the client does not configure an authentication method
                  * the proxy side will set the value of anonymousUserRole to clientAuthRole when it creates a connection
                  * and the value of clientAuthMethod will be none.
-                 * Similarly, should also set the value of authRole to anonymousUserRole on the broker side.
+                 * The broker uses that role for the original principal while authenticating the proxy separately.
                  */
                 if (originalAuthenticationProvider == null) {
-                    authRole = context.getAuthenticationService().getAnonymousUserRole()
+                    originalPrincipal = context.getAuthenticationService().getAnonymousUserRole()
                             .orElseThrow(() ->
                                     new AuthenticationException("No anonymous role, and can't find "
                                             + "AuthenticationProvider for original role using auth method "
                                             + "[" + originalAuthMethod + "] is not available"));
-                    originalPrincipal = authRole;
-                    return CompletableFuture.completedFuture(defaultAuthResult);
+                    originalAuthData = AuthenticationDataAnonymous.INSTANCE;
+                } else {
+                    originalAuthDataCopy = AuthData.of(connect.getOriginalAuthData().getBytes());
+                    originalAuthState = originalAuthenticationProvider.newAuthState(
+                            originalAuthDataCopy,
+                            context.getRemoteAddress(),
+                            context.getSslSession());
                 }
-
-                originalAuthDataCopy = AuthData.of(connect.getOriginalAuthData().getBytes());
-                originalAuthState = originalAuthenticationProvider.newAuthState(
-                        originalAuthDataCopy,
-                        context.getRemoteAddress(),
-                        context.getSslSession());
             } else if (connect.hasOriginalPrincipal()) {
                 originalPrincipal = connect.getOriginalPrincipal();
+                if (!Constants.WEBSOCKET_DUMMY_ORIGINAL_PRINCIPLE.equals(originalPrincipal)) {
+                    // The principal was forwarded without its credentials: the authorization checks get this
+                    // marker for it, never the credentials of the proxy.
+                    originalAuthData = AuthenticationDataForwarded.INSTANCE;
+                }
 
                 if (log.isDebugEnabled()) {
                     log.debug("[{}] Setting original role (forwarded from proxy): {}",

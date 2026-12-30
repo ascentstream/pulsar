@@ -74,7 +74,6 @@ public class RangeEntryCacheImpl implements EntryCache {
     private final RangeCache entries;
     // inserts the managed ledger's added entries, which come in order on the managed ledger's executor
     private final RangeCache.Inserter addedEntriesInserter;
-    private final boolean copyEntries;
     private final PendingReadsManager pendingReadsManager;
 
     private static final double MB = 1024 * 1024;
@@ -83,12 +82,12 @@ public class RangeEntryCacheImpl implements EntryCache {
     private final LongAdder totalAddedEntriesCount = new LongAdder();
     private final EntryLengthFunction entryLengthFunction;
 
-    public RangeEntryCacheImpl(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml, boolean copyEntries,
+    public RangeEntryCacheImpl(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml,
                                RangeCacheRemovalQueue rangeCacheRemovalQueue, EntryLengthFunction entryLengthFunction) {
-        this(manager, ml, copyEntries, rangeCacheRemovalQueue, entryLengthFunction, null);
+        this(manager, ml, rangeCacheRemovalQueue, entryLengthFunction, null);
     }
 
-    RangeEntryCacheImpl(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml, boolean copyEntries,
+    RangeEntryCacheImpl(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml,
                         RangeCacheRemovalQueue rangeCacheRemovalQueue, EntryLengthFunction entryLengthFunction,
                         PendingReadsManager pendingReadsManager) {
         this.manager = manager;
@@ -98,7 +97,6 @@ public class RangeEntryCacheImpl implements EntryCache {
         this.interceptor = ml.getManagedLedgerInterceptor();
         this.entries = new RangeCache(rangeCacheRemovalQueue);
         this.addedEntriesInserter = entries.newInserter();
-        this.copyEntries = copyEntries;
 
         if (log.isDebugEnabled()) {
             log.debug("[{}] Initialized managed-ledger entry cache", ml.getName());
@@ -132,7 +130,8 @@ public class RangeEntryCacheImpl implements EntryCache {
 
     @Override
     public boolean insert(Entry entry) {
-        return insert(entry, copyEntries, addedEntriesInserter);
+        return insert(entry, manager.isCopyEntriesInCache(), manager.isMarkSharedPublishEntries(),
+                addedEntriesInserter);
     }
 
     /**
@@ -147,11 +146,12 @@ public class RangeEntryCacheImpl implements EntryCache {
      * @return the number of entries that were inserted
      */
     public int insert(List<? extends Entry> entriesToInsert, boolean copy) {
+        boolean shouldCopy = copy || manager.isCopyEntriesInCache();
         RangeCache.Inserter inserter = entries.newInserter();
         int inserted = 0;
         for (Entry entry : entriesToInsert) {
             if (!inserter.updateIfCached(entry.getPosition(), cached -> takeExpectedReadCount(cached, entry))
-                    && insert(entry, copy, inserter)) {
+                    && insert(entry, shouldCopy, false, inserter)) {
                 inserted++;
             }
         }
@@ -166,10 +166,11 @@ public class RangeEntryCacheImpl implements EntryCache {
      * @param entry the entry to cache
      * @param copy whether to copy the entry data into a cache owned buffer, always the case when the cache is
      *             configured to copy entries
+     * @param markIfShared whether a shared entry is eligible for publish-pressure cleanup
      * @param inserter the inserter of the entries that this entry is inserted in order with
      * @return whether the entry was inserted
      */
-    private boolean insert(Entry entry, boolean copy, RangeCache.Inserter inserter) {
+    private boolean insert(Entry entry, boolean copy, boolean markIfShared, RangeCache.Inserter inserter) {
         int entryLength = entryLengthFunction.getEntryLength(ml, entry);
 
         if (log.isDebugEnabled()) {
@@ -197,6 +198,7 @@ public class RangeEntryCacheImpl implements EntryCache {
                 EntryImpl.createWithRetainedDuplicate(position, cachedData, entry.getReadCountHandler(),
                             copy ? null : entry.getMessageMetadata());
         cachedData.release();
+        cacheEntry.setSharedPublishCacheEntry(!copy && markIfShared);
         if (inserter.put(position, cacheEntry, entryLength)) {
             totalAddedEntriesSize.add(entryLength);
             totalAddedEntriesCount.increment();
@@ -280,6 +282,11 @@ public class RangeEntryCacheImpl implements EntryCache {
 
         manager.entriesRemoved(sizeRemoved, entriesRemoved);
         pendingReadsManager.invalidateLedger(ledgerId);
+    }
+
+    void clearSharedPublishEntries() {
+        Pair<Integer, Long> removed = entries.removeSharedPublishEntries();
+        manager.entriesRemoved(removed.getRight(), removed.getLeft());
     }
 
     @Override
@@ -629,7 +636,7 @@ public class RangeEntryCacheImpl implements EntryCache {
                                     totalSize += entry.getLength();
                                 }
                                 if (expectedReadCountVal > 0) {
-                                    insert(entriesToReturn, copyEntries || batchRead);
+                                    insert(entriesToReturn, batchRead);
                                 }
 
                                 ml.getMbean().recordReadEntriesOpsCacheMisses(entriesToReturn.size(), totalSize);
@@ -656,14 +663,27 @@ public class RangeEntryCacheImpl implements EntryCache {
                                 expectedReadCount, false));
             }
 
-            if (!(cause instanceof BKException
-                    && ((BKException) cause).getCode() == BKException.Code.TooManyRequestsException)) {
-                ml.invalidateLedgerHandle(lh);
-                pendingReadsManager.invalidateLedger(lh.getId());
+            if (cause instanceof BKException
+                    && ((BKException) cause).getCode() == BKException.Code.TooManyRequestsException) {
+                return CompletableFuture.<List<Entry>>failedFuture(cause);
             }
-
-            CompletableFuture<List<Entry>> failedFuture = CompletableFuture.failedFuture(cause);
-            return failedFuture;
+            pendingReadsManager.invalidateLedger(lh.getId());
+            if (!allowRetry) {
+                ml.invalidateLedgerHandle(lh);
+                return CompletableFuture.<List<Entry>>failedFuture(cause);
+            }
+            // The cached handle keeps the ensembles the ledger had when it was opened: read again once if the ledger
+            // was re-replicated since, instead of failing the read and making the cursor back off
+            return ml.reopenLedgerHandleIfReplicated(lh).thenCompose(reopened -> {
+                if (reopened == null) {
+                    return CompletableFuture.<List<Entry>>failedFuture(cause);
+                }
+                if (log.isDebugEnabled()) {
+                    log.debug("[{}] Read failed on a handle of ledger {} with outdated ensembles, reading again with"
+                            + " the current ones", ml.getName(), lh.getId());
+                }
+                return readFromStorage(reopened, firstEntry, lastEntry, maxSizeBytes, expectedReadCount, false);
+            });
         }).thenCompose(Function.identity());
     }
 

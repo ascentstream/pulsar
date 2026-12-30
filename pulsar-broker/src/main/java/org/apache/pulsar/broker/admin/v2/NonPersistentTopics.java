@@ -26,6 +26,7 @@ import io.swagger.annotations.ApiResponses;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -49,8 +50,12 @@ import javax.ws.rs.core.Response;
 import javax.ws.rs.core.Response.Status;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.PulsarServerException;
+import org.apache.pulsar.broker.admin.impl.TopicListResponseMemoryLimiter;
 import org.apache.pulsar.broker.service.Topic;
+import org.apache.pulsar.broker.topiclistlimit.TopicListing;
 import org.apache.pulsar.broker.web.RestException;
+import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace;
+import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.EntryFilters;
@@ -103,7 +108,7 @@ public class NonPersistentTopics extends PersistentTopics {
         validateTopicOwnershipAsync(topicName, authoritative).whenComplete((__, ex) -> {
             if (ex != null) {
                 Throwable actEx = FutureUtil.unwrapCompletionException(ex);
-                if (isNot307And404Exception(actEx)) {
+                if (isNot307And4xxException(actEx)) {
                     log.error("[{}] Failed to get internal stats for topic {}", clientAppId(), topicName, ex);
                 }
                 resumeAsyncResponseExceptionally(asyncResponse, actEx);
@@ -147,7 +152,7 @@ public class NonPersistentTopics extends PersistentTopics {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get internal stats for topic {}", clientAppId(), topicName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -188,10 +193,12 @@ public class NonPersistentTopics extends PersistentTopics {
         try {
             validateNamespaceName(tenant, namespace);
             validateGlobalNamespaceOwnership();
-            validateTopicName(tenant, namespace, encodedTopic);
+            validatePartitionedTopicName(tenant, namespace, encodedTopic);
             internalCreatePartitionedTopic(asyncResponse, numPartitions, createLocalTopicOnly);
         } catch (Exception e) {
-            log.error("[{}] Failed to create partitioned topic {}", clientAppId(), topicName, e);
+            if (isNot307And4xxException(e)) {
+                log.error("[{}] Failed to create partitioned topic {}", clientAppId(), topicName, e);
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -241,17 +248,15 @@ public class NonPersistentTopics extends PersistentTopics {
                 throw new RestException(Response.Status.PRECONDITION_FAILED,
                         "Partitioned Topic Name should not contain '-partition-'");
             }
-            if (topicName.isGlobal()) {
-                try {
-                    validateGlobalNamespaceOwnership(namespaceName);
-                } catch (Exception e) {
-                    log.error("[{}] Failed to get partitioned stats for {}", clientAppId(), topicName, e);
-                    resumeAsyncResponseExceptionally(asyncResponse, e);
-                    return;
-                }
-            }
-            getPartitionedTopicMetadataAsync(topicName,
-                    authoritative, false).thenAccept(partitionMetadata -> {
+            validateTopicOperationAsync(topicName, TopicOperation.GET_STATS)
+                    .thenCompose(__ -> {
+                        if (topicName.isGlobal()) {
+                            return validateGlobalNamespaceOwnershipAsync(namespaceName);
+                        }
+                        return CompletableFuture.completedFuture(null);
+                    })
+                    .thenCompose(__ -> getPartitionedTopicMetadataAsync(topicName, authoritative, false))
+                    .thenAccept(partitionMetadata -> {
                 if (partitionMetadata.partitions == 0) {
                     asyncResponse.resume(new RestException(Status.NOT_FOUND,
                             String.format("Partitioned topic not found %s", topicName.toString())));
@@ -280,6 +285,12 @@ public class NonPersistentTopics extends PersistentTopics {
                 }
 
                 FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
+                    Optional<Throwable> failure = getFailureOfAllPartitionStats(topicStatsFutureList);
+                    if (failure.isPresent()) {
+                        log.error("Failed to get partitioned stats for {}", topicName, failure.get());
+                        resumeAsyncResponseExceptionally(asyncResponse, failure.get());
+                        return null;
+                    }
                     CompletableFuture<TopicStats> statFuture = null;
                     for (int i = 0; i < topicStatsFutureList.size(); i++) {
                         statFuture = topicStatsFutureList.get(i);
@@ -317,7 +328,9 @@ public class NonPersistentTopics extends PersistentTopics {
                     return null;
                 });
             }).exceptionally(ex -> {
-                log.error("[{}] Failed to get partitioned stats for {}", clientAppId(), topicName, ex);
+                if (isNot307And4xxException(ex)) {
+                    log.error("[{}] Failed to get partitioned stats for {}", clientAppId(), topicName, ex);
+                }
                 resumeAsyncResponseExceptionally(asyncResponse, ex);
                 return null;
             });
@@ -403,8 +416,21 @@ public class NonPersistentTopics extends PersistentTopics {
             return;
         }
 
-        final List<CompletableFuture<List<String>>> futures = new ArrayList<>();
         final List<String> boundaries = policies.bundles.getBoundaries();
+        // the topics are collected from the bundle topic listings (getListFromBundle) of the bundle owners
+        TopicListResponseMemoryLimiter.listTopicsFromOtherListings(pulsar().getBrokerService(), asyncResponse,
+                () -> getNonPersistentTopicsFromBundles(boundaries, nsBundle))
+                .thenAccept(nonPersistentTopics ->
+                        asyncResponse.resume(filterSystemTopic(nonPersistentTopics, includeSystemTopic)))
+                .exceptionally(ex -> {
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
+    }
+
+    private CompletableFuture<List<String>> getNonPersistentTopicsFromBundles(List<String> boundaries,
+                                                                              String nsBundle) {
+        final List<CompletableFuture<List<String>>> futures = new ArrayList<>();
         for (int i = 0; i < boundaries.size() - 1; i++) {
             final String bundle = String.format("%s_%s", boundaries.get(i), boundaries.get(i + 1));
             if (StringUtils.isNotBlank(nsBundle) && !nsBundle.equals(bundle)) {
@@ -415,28 +441,20 @@ public class NonPersistentTopics extends PersistentTopics {
             } catch (PulsarServerException e) {
                 log.error("[{}] Failed to get list of topics under namespace {}/{}", clientAppId(), namespaceName,
                         bundle, e);
-                asyncResponse.resume(new RestException(e));
-                return;
+                return CompletableFuture.failedFuture(new RestException(e));
             }
         }
-
-        FutureUtil.waitForAll(futures).whenComplete((result, ex) -> {
-            if (ex != null) {
-                resumeAsyncResponseExceptionally(asyncResponse, ex);
-            } else {
-                final List<String> topics = new ArrayList<>();
-                for (int i = 0; i < futures.size(); i++) {
-                    List<String> topicList = futures.get(i).join();
-                    if (topicList != null) {
-                        topics.addAll(topicList);
-                    }
+        return FutureUtil.waitForAll(futures).thenApply(__ -> {
+            final List<String> topics = new ArrayList<>();
+            for (int i = 0; i < futures.size(); i++) {
+                List<String> topicList = futures.get(i).join();
+                if (topicList != null) {
+                    topics.addAll(topicList);
                 }
-                final List<String> nonPersistentTopics =
-                        topics.stream()
-                                .filter(name -> !TopicName.get(name).isPersistent())
-                                .collect(Collectors.toList());
-                asyncResponse.resume(filterSystemTopic(nonPersistentTopics, includeSystemTopic));
             }
+            return topics.stream()
+                    .filter(name -> !TopicName.get(name).isPersistent())
+                    .collect(Collectors.toList());
         });
     }
 
@@ -477,24 +495,15 @@ public class NonPersistentTopics extends PersistentTopics {
                 asyncResponse.resume(Response.noContent().build());
             } else {
                 validateNamespaceBundleOwnershipAsync(namespaceName, bundleRange, true, true)
-                        .thenAccept(nsBundle -> {
-                            final var bundleTopics = pulsar().getBrokerService().getMultiLayerTopicsMap()
-                                    .get(namespaceName.toString());
-                            if (bundleTopics == null || bundleTopics.isEmpty()) {
-                                asyncResponse.resume(Collections.emptyList());
-                                return;
-                            }
-                            final List<String> topicList = new ArrayList<>();
-                            String bundleKey = namespaceName.toString() + "/" + nsBundle.getBundleRange();
-                            final var topicMap = bundleTopics.get(bundleKey);
-                            if (topicMap != null) {
-                                topicList.addAll(topicMap.keySet().stream()
-                                        .filter(name -> !TopicName.get(name).isPersistent())
-                                        .collect(Collectors.toList()));
-                            }
-                            asyncResponse.resume(topicList);
-                        }).exceptionally(ex -> {
-                            if (isNot307And404Exception(ex)) {
+                        .thenCompose(nsBundle -> TopicListResponseMemoryLimiter.listTopics(
+                                pulsar().getBrokerService(), asyncResponse,
+                                TopicListing.ownedBundleTopics(namespaceName.toString(),
+                                        CommandGetTopicsOfNamespace.Mode.NON_PERSISTENT, nsBundle.getBundleRange()),
+                                null,
+                                () -> CompletableFuture.completedFuture(getNonPersistentTopicsOfBundle(nsBundle))))
+                        .thenAccept(asyncResponse::resume)
+                        .exceptionally(ex -> {
+                            if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                                 log.error("[{}] Failed to list topics on namespace bundle {}/{}", clientAppId(),
                                         namespaceName, bundleRange, ex);
                             }
@@ -503,7 +512,7 @@ public class NonPersistentTopics extends PersistentTopics {
                         });
             }
         }).exceptionally(ex -> {
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error("[{}] Failed to list topics on namespace bundle {}/{}", clientAppId(),
                         namespaceName, bundleRange, ex);
             }
@@ -634,6 +643,22 @@ public class NonPersistentTopics extends PersistentTopics {
                     handleTopicPolicyException("removeEntryFilters", ex, asyncResponse);
                     return null;
                 });
+    }
+
+    private List<String> getNonPersistentTopicsOfBundle(NamespaceBundle nsBundle) {
+        final var bundleTopics = pulsar().getBrokerService().getMultiLayerTopicsMap()
+                .get(namespaceName.toString());
+        if (bundleTopics == null || bundleTopics.isEmpty()) {
+            return Collections.emptyList();
+        }
+        String bundleKey = namespaceName.toString() + "/" + nsBundle.getBundleRange();
+        final var topicMap = bundleTopics.get(bundleKey);
+        if (topicMap == null) {
+            return Collections.emptyList();
+        }
+        return topicMap.keySet().stream()
+                .filter(name -> !TopicName.get(name).isPersistent())
+                .collect(Collectors.toList());
     }
 
     private Topic getTopicReference(TopicName topicName) {

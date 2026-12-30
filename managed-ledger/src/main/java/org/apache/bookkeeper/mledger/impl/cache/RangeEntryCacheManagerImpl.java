@@ -24,6 +24,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -43,11 +44,19 @@ import org.slf4j.LoggerFactory;
 @SuppressWarnings("checkstyle:javadoctype")
 public class RangeEntryCacheManagerImpl implements EntryCacheManager {
 
+    @Getter
+    @Setter
+    private volatile boolean markSharedPublishEntries;
+
+    public void clearSharedPublishEntries() {
+        caches.values().forEach(RangeEntryCacheImpl::clearSharedPublishEntries);
+    }
+
     private volatile long maxSize;
     private volatile long evictionTriggerThreshold;
     private volatile double cacheEvictionWatermark;
     private final AtomicLong currentSize = new AtomicLong(0);
-    private final ConcurrentMap<String, EntryCache> caches = new ConcurrentHashMap();
+    private final ConcurrentMap<String, RangeEntryCacheImpl> caches = new ConcurrentHashMap<>();
     private final RangeCacheRemovalQueue rangeCacheRemovalQueue;
     private final RangeEntryCacheManagerEvictionHandler evictionHandler;
 
@@ -90,8 +99,8 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
             return new EntryCacheDisabled((ManagedLedgerImpl) ml);
         }
 
-        EntryCache newEntryCache =
-                new RangeEntryCacheImpl(this, (ManagedLedgerImpl) ml, mlFactory.getConfig().isCopyEntriesInCache(),
+        RangeEntryCacheImpl newEntryCache =
+                new RangeEntryCacheImpl(this, (ManagedLedgerImpl) ml,
                         rangeCacheRemovalQueue, entryLengthFunction);
         EntryCache currentEntryCache = caches.putIfAbsent(ml.getName(), newEntryCache);
         if (currentEntryCache != null) {
@@ -110,6 +119,16 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
     @Override
     public void updateCacheEvictionWatermark(double cacheEvictionWatermark) {
         this.cacheEvictionWatermark = cacheEvictionWatermark;
+    }
+
+    public void updateCopyEntriesInCache(boolean copyEntries) {
+        mlFactory.getConfig().setCopyEntriesInCache(copyEntries);
+    }
+
+    boolean isCopyEntriesInCache() {
+        // Read the shared volatile policy on insertion. Per-cache snapshots can miss or overwrite updates while
+        // a cache is being constructed or published; existing entries deliberately keep their original buffers.
+        return mlFactory.getConfig().isCopyEntriesInCache();
     }
 
     @Override
@@ -156,16 +175,23 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
     }
 
     private void triggerEvictionToMakeSpace(CompletableFuture<Void> evictionCompletionFuture) {
-        mlFactory.getCacheEvictionExecutor().execute(() -> {
-            try {
-                // Trigger a new cache eviction cycle to bring the used memory below the cacheEvictionWatermark
-                // percentage limit
-                doEvictToWatermarkWhenOverThreshold();
-            } finally {
-                evictionCompletionFuture.complete(null);
-                evictionInProgress.set(null);
-            }
-        });
+        try {
+            mlFactory.getCacheEvictionExecutor().execute(() -> {
+                try {
+                    // Trigger a new cache eviction cycle to bring the used memory below the cacheEvictionWatermark
+                    // percentage limit
+                    doEvictToWatermarkWhenOverThreshold();
+                } finally {
+                    evictionCompletionFuture.complete(null);
+                    evictionInProgress.set(null);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // The factory is shutting down and clears the cache. The insert that asked for the eviction must not
+            // fail: it runs in the completion of an add, which would lose its callback
+            evictionCompletionFuture.complete(null);
+            evictionInProgress.set(null);
+        }
     }
 
     private void doEvictToWatermarkWhenOverThreshold() {

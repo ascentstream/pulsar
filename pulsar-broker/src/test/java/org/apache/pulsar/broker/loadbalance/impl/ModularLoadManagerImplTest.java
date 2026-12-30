@@ -24,6 +24,7 @@ import static org.apache.pulsar.broker.resources.LoadBalanceResources.BUNDLE_DAT
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -87,8 +88,11 @@ import org.apache.pulsar.common.naming.NamespaceBundles;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.ServiceUnitId;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AutoFailoverPolicyData;
+import org.apache.pulsar.common.policies.data.AutoFailoverPolicyType;
 import org.apache.pulsar.common.policies.data.BundlesData;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.NamespaceIsolationData;
 import org.apache.pulsar.common.policies.data.NamespaceIsolationDataImpl;
 import org.apache.pulsar.common.policies.data.ResourceQuota;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
@@ -493,8 +497,9 @@ public class ModularLoadManagerImplTest {
 
     @Test
     public void testBrokerAffinityLookupUsesFullBundleName() throws Exception {
-        String affinityBroker1 = "affinity-broker-1";
-        String affinityBroker2 = "affinity-broker-2";
+        primaryLoadManager.updateAll();
+        String affinityBroker1 = primaryBrokerId;
+        String affinityBroker2 = secondaryBrokerId;
         NamespaceBundle bundle1 = makeBundle("tenant-1", "ns-1");
         NamespaceBundle bundle2 = makeBundle("tenant-1", "ns-2");
 
@@ -509,6 +514,30 @@ public class ModularLoadManagerImplTest {
         Assert.assertTrue(leastLoadedBroker2.isPresent());
         Assert.assertEquals(leastLoadedBroker1.get().getResourceId(), affinityBroker1);
         Assert.assertEquals(leastLoadedBroker2.get().getResourceId(), affinityBroker2);
+    }
+
+    @Test
+    public void testPreallocatedBundleLookupDoesNotWaitForMetadata() throws Exception {
+        NamespaceBundle bundle = makeBundle("tenant-1", "ns-1");
+        primaryLoadManager.updateAll();
+        String broker = primaryLoadManager.selectBrokerForAssignmentAsync(bundle).get(10, TimeUnit.SECONDS).get();
+        BundleData bundleData = primaryLoadManager.getBundleDataOrDefaultAsync(bundle.toString()).join();
+        ModularLoadManagerImpl lm = spy(primaryLoadManager);
+        CompletableFuture<BundleData> pendingBundleData = new CompletableFuture<>();
+        CompletableFuture<Set<String>> pendingBrokers = new CompletableFuture<>();
+        doReturn(pendingBundleData).when(lm).getBundleDataOrDefaultAsync(bundle.toString());
+        doReturn(pendingBrokers).when(lm).getAvailableBrokersAsync();
+
+        try {
+            // Hold metadata futures pending to prove the preallocated answer does not wait for them.
+            assertEquals(lm.selectBrokerForAssignmentAsync(bundle).get(1, TimeUnit.SECONDS), Optional.of(broker));
+            assertEquals(CompletableFuture.supplyAsync(() -> lm.selectBrokerForAssignment(bundle), executor)
+                            .get(1, TimeUnit.SECONDS),
+                    Optional.of(broker));
+        } finally {
+            pendingBrokers.complete(Set.of(pulsar1.getBrokerId(), pulsar2.getBrokerId()));
+            pendingBundleData.complete(bundleData != null ? bundleData : new BundleData());
+        }
     }
 
     /**
@@ -607,7 +636,9 @@ public class ModularLoadManagerImplTest {
         final NamespaceBundleStats stats1 = new NamespaceBundleStats();
         final NamespaceBundleStats stats2 = new NamespaceBundleStats();
         stats1.msgRateIn = 100;
+        stats1.msgThroughputIn = 100;
         stats2.msgRateIn = 200;
+        stats2.msgThroughputIn = 200;
         final Map<String, NamespaceBundleStats> statsMap = new ConcurrentHashMap<>();
         statsMap.put(mockBundleName(1), stats1);
         statsMap.put(mockBundleName(2), stats2);
@@ -734,7 +765,9 @@ public class ModularLoadManagerImplTest {
         final NamespaceBundleStats stats1 = new NamespaceBundleStats();
         final NamespaceBundleStats stats2 = new NamespaceBundleStats();
         stats1.msgRateIn = 100;
+        stats1.msgThroughputIn = 100;
         stats2.msgRateIn = 200;
+        stats2.msgThroughputIn = 200;
         final Map<String, NamespaceBundleStats> statsMap = new ConcurrentHashMap<>();
         statsMap.put(mockBundleName(1), stats1);
         statsMap.put(mockBundleName(2), stats2);
@@ -869,6 +902,87 @@ public class ModularLoadManagerImplTest {
 
         currentData.setNumBundles(100);
         assert (!needUpdate.get());
+    }
+
+    public static class LoadManagerWithoutNotifications extends ModularLoadManagerImpl {
+        @Override
+        public void handleDataNotification(Notification notification) {
+            // Exercise startup before the registration notification refreshes the load data.
+        }
+    }
+
+    @Test
+    public void testAssignmentBeforeBrokerReportRefresh() throws Exception {
+        admin1.clusters().createCluster("use", ClusterData.builder()
+                .serviceUrl(pulsar1.getWebServiceAddress()).build());
+        var failover = AutoFailoverPolicyData.builder().policyType(AutoFailoverPolicyType.min_available)
+                .parameters(Map.of("min_limit", "1", "usage_threshold", "100")).build();
+        admin1.clusters().createNamespaceIsolationPolicy("use", "failover", NamespaceIsolationData.builder()
+                .namespaces(List.of("example/isolated-.*")).primary(List.of(primaryBrokerId))
+                .secondary(List.of(secondaryBrokerId)).autoFailoverPolicy(failover).build());
+        admin1.clusters().createNamespaceIsolationPolicy("use", "strict", NamespaceIsolationData.builder()
+                .namespaces(List.of("example/strict")).primary(List.of(primaryBrokerId))
+                .secondary(List.of("unregistered")).autoFailoverPolicy(failover).build());
+
+        // Both brokers are registered, but the leader has only seen the secondary's report.
+        @Cleanup("stop")
+        var manager = new LoadManagerWithoutNotifications();
+        manager.initialize(pulsar1);
+        var reports = manager.getLoadData().getBrokerData();
+        var secondary = new LocalBrokerData();
+        secondary.setLoadManagerClassName(ModularLoadManagerImpl.class.getName());
+        reports.put(secondaryBrokerId, new BrokerData(secondary));
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(manager.getAvailableBrokers(), Set.of(primaryBrokerId, secondaryBrokerId)));
+        NamespaceBundle strict = makeBundle("example", "strict");
+        for (var strategy : List.of(new AvgShedder(), new LeastLongTermMessageRate())) {
+            manager.setPlacementStrategy(strategy);
+            NamespaceBundle bundle = makeBundle("example", "isolated-" + strategy.getClass().getSimpleName());
+            assertEquals(manager.selectBrokerForAssignmentAsync(bundle).get(10, TimeUnit.SECONDS),
+                    Optional.of(secondaryBrokerId));
+            assertEquals(manager.selectBrokerForAssignment(strict), Optional.empty());
+        }
+
+        // A partial report cannot be used even for an explicit destination or an overload retry.
+        reports.put(primaryBrokerId, new BrokerData(null));
+        pulsar1.getConfiguration().setLoadBalancerBrokerOverloadedThresholdPercentage(-1);
+        NamespaceBundle bundle = makeBundle("example", "isolated-retry");
+        var wrapper = new ModularLoadManagerWrapper(manager);
+        wrapper.setNamespaceBundleAffinity(bundle.toString(), primaryBrokerId);
+        assertEquals(wrapper.getLeastLoaded(bundle).map(ResourceUnit::getResourceId), Optional.of(secondaryBrokerId));
+        wrapper.setNamespaceBundleAffinity(strict.toString(), primaryBrokerId);
+        assertEquals(wrapper.getLeastLoadedAsync(strict).get(10, TimeUnit.SECONDS), Optional.empty());
+
+        // Restore candidates after a filter error, and after the class filter removes the only candidate.
+        pulsar1.getConfiguration().setPreferLaterVersions(true);
+        assertEquals(manager.selectBroker(makeBundle("example", "isolated-version")), Optional.of(secondaryBrokerId));
+        pulsar1.getConfiguration().setPreferLaterVersions(false);
+        secondary.setLoadManagerClassName(null);
+        assertEquals(manager.selectBroker(makeBundle("example", "isolated-class")), Optional.of(secondaryBrokerId));
+
+        manager.updateAll();
+        assertEquals(manager.selectBrokerForAssignment(strict), Optional.of(primaryBrokerId));
+    }
+
+    @Test
+    public void testBrokerRemovalClearsPreallocation() throws Exception {
+        @Cleanup("stop")
+        var manager = spy(new LoadManagerWithoutNotifications());
+        manager.initialize(pulsar1);
+        doReturn(false).when(manager).isLeader();
+        manager.updateAll();
+        NamespaceBundle bundle = makeBundle("example", "reassign");
+        manager.setPlacementStrategy((candidates, data, load, conf) -> Optional.of(primaryBrokerId));
+        assertEquals(manager.selectBrokerForAssignment(bundle), Optional.of(primaryBrokerId));
+
+        // The broker leaves and registers again under the same ID before the next lookup.
+        doReturn(Set.of(secondaryBrokerId)).when(manager).getAvailableBrokers();
+        manager.updateAll();
+        doReturn(Set.of(primaryBrokerId, secondaryBrokerId)).when(manager).getAvailableBrokers();
+        manager.updateAll();
+        assertTrue(manager.getLoadData().getBrokerData().containsKey(primaryBrokerId));
+        manager.setPlacementStrategy((candidates, data, load, conf) -> Optional.of(secondaryBrokerId));
+        assertEquals(manager.selectBrokerForAssignment(bundle), Optional.of(secondaryBrokerId));
     }
 
     /**

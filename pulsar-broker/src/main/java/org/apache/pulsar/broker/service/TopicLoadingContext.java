@@ -21,10 +21,8 @@ package org.apache.pulsar.broker.service;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.Setter;
@@ -34,24 +32,6 @@ import org.apache.pulsar.common.util.LatencyTracer;
 import org.jspecify.annotations.Nullable;
 
 public class TopicLoadingContext extends LatencyTracer {
-
-    public enum TopicLoadingStage {
-        NAMESPACE_POLICIES("namespace policies", TopicLoadFailureReason.TIMEOUT_LOAD_NAMESPACE_POLICIES),
-        TOPIC_POLICIES("topic policies", TopicLoadFailureReason.TIMEOUT_LOAD_TOPIC_POLICIES),
-        OPEN_ML("open-ml", TopicLoadFailureReason.TIMEOUT_LOAD_ML),
-        INITIALIZE("init", TopicLoadFailureReason.TIMEOUT_INIT),
-        PRE_CREATE_COMPACTED_SUB("pre-create compacted sub", TopicLoadFailureReason.TIMEOUT_INIT),
-        REPLICATION("replication", TopicLoadFailureReason.TIMEOUT_INIT),
-        DEDUPLICATION("deduplication", TopicLoadFailureReason.TIMEOUT_DEDUP);
-
-        private final String tracePoint;
-        private final TopicLoadFailureReason timeoutReason;
-
-        TopicLoadingStage(String tracePoint, TopicLoadFailureReason timeoutReason) {
-            this.tracePoint = tracePoint;
-            this.timeoutReason = timeoutReason;
-        }
-    }
 
     @Getter
     private final TopicName topicName;
@@ -63,9 +43,12 @@ public class TopicLoadingContext extends LatencyTracer {
     private CompletableFuture<Optional<Topic>> topicFuture;
     @Getter
     @Setter
+    @Nullable private Supplier<CompletableFuture<Boolean>> ownershipChecker;
+    @Nullable
+    private volatile Long timeoutTimeInMillis;
+    @Getter
+    @Setter
     @Nullable private Map<String, String> properties;
-    private final AtomicReference<TopicLoadFailureReason> failureReason = new AtomicReference<>();
-    private final ConcurrentHashMap<TopicLoadingStage, AtomicInteger> pendingStages = new ConcurrentHashMap<>();
 
     @Getter
     @Setter
@@ -79,8 +62,8 @@ public class TopicLoadingContext extends LatencyTracer {
                                CompletableFuture<Optional<Topic>> topicFuture,
                                @Nullable Map<String, String> properties, String clientVersion,
                                String proxyVersion) {
-        // The topic loading could be ended asynchronously by a timeout event, so we need a thread safe queue here
-        super(new ConcurrentLinkedQueue<>(), System::nanoTime);
+        // The topic loading could be ended asynchronously by a timeout event, so the trace points must be thread safe
+        super(System::nanoTime, 32);
         this.topicName = topicName;
         this.createIfMissing = createIfMissing;
         this.topicFuture = topicFuture;
@@ -89,44 +72,87 @@ public class TopicLoadingContext extends LatencyTracer {
         this.proxyVersion = proxyVersion;
     }
 
-    public <T> CompletableFuture<T> trace(TopicLoadingStage stage, CompletableFuture<T> future) {
-        if (future.isDone()) {
-            return future;
+    public void close(boolean timedOut) {
+        if (timedOut) {
+            this.timeoutTimeInMillis = System.currentTimeMillis();
         }
-        start(stage);
-        return future.whenComplete((__, ___) -> {
-            finish(stage);
-        });
+        super.close();
     }
 
-    public void start(TopicLoadingStage stage) {
-        pendingStages.computeIfAbsent(stage, __ -> new AtomicInteger()).incrementAndGet();
+    @Override
+    @Nullable
+    public Long getTimeoutTimeInMillis() {
+        return timeoutTimeInMillis;
     }
 
-    public void finish(TopicLoadingStage stage) {
-        pendingStages.computeIfPresent(stage, (__, count) -> count.decrementAndGet() == 0 ? null : count);
-        trace(stage.tracePoint);
-    }
-
-    public void setTopicLoadFailureReason(TopicLoadFailureReason reason) {
-        failureReason.compareAndSet(null, reason);
+    @Override
+    protected String resolveFailureReason(TracePoint tracePoint) {
+        Throwable throwable = getTracePointFailure(tracePoint);
+        TopicLoadFailureReason reason = throwable instanceof TimeoutException
+                ? getTimeoutReason(tracePoint.name()) : getFailureReason(tracePoint.name());
+        return reason == null ? super.resolveFailureReason(tracePoint) : reason.name();
     }
 
     public TopicLoadFailureReason getTopicLoadFailureReason() {
-        return failureReason.get();
+        String reason = getFailureReason();
+        try {
+            return reason == null ? null : TopicLoadFailureReason.valueOf(reason);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     public TopicLoadFailureReason getTopicLoadTimeoutReason() {
-        boolean namespacePoliciesPending = pendingStages.containsKey(TopicLoadingStage.NAMESPACE_POLICIES);
-        boolean topicPoliciesPending = pendingStages.containsKey(TopicLoadingStage.TOPIC_POLICIES);
-        if (namespacePoliciesPending != topicPoliciesPending) {
-            return namespacePoliciesPending
-                    ? TopicLoadFailureReason.TIMEOUT_LOAD_NAMESPACE_POLICIES
-                    : TopicLoadFailureReason.TIMEOUT_LOAD_TOPIC_POLICIES;
+        // If closed, we can use the reverse convenience set to obtain the last pending action, as the subsequent ones
+        // are often sub-actions of the previous one.
+        if (isClosed()) {
+            for (int i = tracePoints.size() - 1; i >= 0; i--) {
+                if (tracePoints.get(i).isPending()) {
+                    TopicLoadFailureReason reason = getTimeoutReason(tracePoints.get(i).name());
+                    if (reason != null) {
+                        return reason;
+                    }
+                }
+            }
         }
-        if (pendingStages.size() != 1) {
-            return TopicLoadFailureReason.TIMEOUT;
+        for (TracePoint pendingTracePoint : getPendingTracePoints()) {
+            TopicLoadFailureReason reason = getTimeoutReason(pendingTracePoint.name());
+            if (reason != null) {
+                return reason;
+            }
         }
-        return pendingStages.keySet().iterator().next().timeoutReason;
+        return TopicLoadFailureReason.TIMEOUT;
+    }
+
+    private static TopicLoadFailureReason getTimeoutReason(String pendingStep) {
+        return switch (pendingStep) {
+            case TopicLoadingTracePoints.NAMESPACE_POLICIES, TopicLoadingTracePoints.LOCAL_POLICIES ->
+                    TopicLoadFailureReason.TIMEOUT_LOAD_NAMESPACE_POLICIES;
+            case TopicLoadingTracePoints.LOCAL_TOPIC_POLICIES, TopicLoadingTracePoints.GLOBAL_TOPIC_POLICIES ->
+                    TopicLoadFailureReason.TIMEOUT_LOAD_TOPIC_POLICIES;
+            case TopicLoadingTracePoints.OPEN_ML -> TopicLoadFailureReason.TIMEOUT_LOAD_ML;
+            case TopicLoadingTracePoints.INIT, TopicLoadingTracePoints.PRE_CREATE_COMPACTED_SUB,
+                 TopicLoadingTracePoints.REPLICATION -> TopicLoadFailureReason.TIMEOUT_INIT;
+            case TopicLoadingTracePoints.DEDUPLICATION -> TopicLoadFailureReason.TIMEOUT_DEDUP;
+            default -> null;
+        };
+    }
+
+    private static TopicLoadFailureReason getFailureReason(String pendingStep) {
+        return switch (pendingStep) {
+            case TopicLoadingTracePoints.NAMESPACE_POLICIES, TopicLoadingTracePoints.LOCAL_POLICIES ->
+                    TopicLoadFailureReason.FAILED_LOAD_NAMESPACE_POLICIES;
+            case TopicLoadingTracePoints.LOCAL_TOPIC_POLICIES, TopicLoadingTracePoints.GLOBAL_TOPIC_POLICIES ->
+                    TopicLoadFailureReason.FAILED_LOAD_TOPIC_POLICIES;
+            case TopicLoadingTracePoints.OPEN_ML -> TopicLoadFailureReason.FAILED_LOAD_ML;
+            case TopicLoadingTracePoints.OWNERSHIP, TopicLoadingTracePoints.OWNERSHIP_BEFORE_TOPIC_POLICIES ->
+                    TopicLoadFailureReason.FAILED_CHECK_OWNERSHIP;
+            case TopicLoadingTracePoints.TOPIC_EXISTS, TopicLoadingTracePoints.PROPERTIES ->
+                    TopicLoadFailureReason.FAILED_ACCESS_METADATA_STORE;
+            case TopicLoadingTracePoints.INIT, TopicLoadingTracePoints.PRE_CREATE_COMPACTED_SUB,
+                 TopicLoadingTracePoints.REPLICATION, TopicLoadingTracePoints.DEDUPLICATION ->
+                    TopicLoadFailureReason.FAILED_INIT;
+            default -> null;
+        };
     }
 }

@@ -22,8 +22,10 @@ import static java.util.Objects.requireNonNull;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
+import io.prometheus.client.Collector;
 import io.prometheus.client.Counter;
 import io.prometheus.client.Gauge;
+import io.prometheus.client.SimpleCollector;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -35,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
@@ -148,10 +151,19 @@ public class ResourceGroup implements AutoCloseable{
         log.info("attaching topic dispatch rate limiter {} to {}", this.resourceGroupDispatchLimiter, rgName);
     }
 
-    protected void updateResourceGroup(org.apache.pulsar.common.policies.data.ResourceGroup rgConfig) {
+    /**
+     * Applies the config to the group.
+     *
+     * @return false if the group is being deleted (its publish limiter is already cleared), true otherwise
+     */
+    protected boolean updateResourceGroup(org.apache.pulsar.common.policies.data.ResourceGroup rgConfig) {
         synchronized (this) {
             if (isClosed) {
-                return;
+                return true;
+            }
+            // resourceGroupDelete clears the limiter before it removes the group from the map.
+            if (this.resourceGroupPublishLimiter == null) {
+                return false;
             }
             updateMonitoringClassFieldsMap(rgConfig);
             BytesAndMessagesCount pubBmc = new BytesAndMessagesCount();
@@ -159,6 +171,7 @@ public class ResourceGroup implements AutoCloseable{
             pubBmc.bytes = rgConfig.getPublishRateInBytes() == null ? -1 : rgConfig.getPublishRateInBytes();
             this.resourceGroupPublishLimiter.update(pubBmc);
             updateReplicationDispatchLimiters(rgConfig);
+            return true;
         }
     }
 
@@ -331,7 +344,28 @@ public class ResourceGroup implements AutoCloseable{
 
     // Transport manager mandated op.
     public void rgResourceUsageListener(String broker, ResourceUsage resourceUsage) {
-        this.getUsageFromMonitoredEntity(resourceUsage, broker);
+        deletionLock.readLock().lock();
+        try {
+            if (deleted) {
+                return;
+            }
+            this.getUsageFromMonitoredEntity(resourceUsage, broker);
+        } finally {
+            deletionLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Marks this resource group as deleted: remote usage reports that arrive after this method has returned are
+     * ignored, and the reports that were being applied have completed.
+     */
+    void markDeleted() {
+        deletionLock.writeLock().lock();
+        try {
+            deleted = true;
+        } finally {
+            deletionLock.writeLock().unlock();
+        }
     }
 
     private MonitoringKey getMonitoringKey(ResourceGroupMonitoringClass monClass, String remoteCluster) {
@@ -394,6 +428,43 @@ public class ResourceGroup implements AutoCloseable{
                 break;
         }
         return value;
+    }
+
+    // Drop the usage of the remote brokers that have not reported for longer than expiryMillis, so that the usage
+    // they last reported does not count forever, and remove their RemoteBroker series of the remote usage counters.
+    protected void removeStaleRemoteBrokerUsage(ResourceGroupMonitoringClass monClass, long expiryMillis) {
+        final long oldestValidReadTime = System.currentTimeMillis() - expiryMillis;
+        monitoringClassFieldsMap.forEach((key, monEntity) -> {
+            if (key.getResourceGroupMonitoringClass() != monClass || monEntity.usageFromOtherBrokers == null) {
+                return;
+            }
+            monEntity.usageFromOtherBrokersLock.lock();
+            try {
+                monEntity.usageFromOtherBrokers.asMap().entrySet().removeIf(entry -> {
+                    final PerBrokerUsageStats brokerUsage = entry.getValue();
+                    if (brokerUsage.lastResourceUsageReadTimeMSecsSinceEpoch >= oldestValidReadTime) {
+                        return false;
+                    }
+                    final String broker = entry.getKey();
+                    // The usage counters and gauges are also labeled with the remote cluster of this entry.
+                    final String rgId = this.ruConsumer.getID();
+                    final String remoteCluster =
+                            key.getRemoteCluster() != null ? key.getRemoteCluster() : "";
+                    rgRemoteUsageReportsBytes.remove(rgId, monClass.name(), broker, remoteCluster);
+                    rgRemoteUsageReportsMessages.remove(rgId, monClass.name(), broker, remoteCluster);
+                    rgRemoteUsageReportsBytesGauge.remove(rgId, monClass.name(), broker, remoteCluster);
+                    rgRemoteUsageReportsMessagesGauge.remove(rgId, monClass.name(), broker, remoteCluster);
+                    if (log.isDebugEnabled()) {
+                        log.debug("removeStaleRemoteBrokerUsage for RG={}: removed the usage of broker={} for "
+                                        + "monClass={}, remoteCluster={}, it has not reported for more than {} ms",
+                                this.resourceGroupName, broker, monClass, key.getRemoteCluster(), expiryMillis);
+                    }
+                    return true;
+                });
+            } finally {
+                monEntity.usageFromOtherBrokersLock.unlock();
+            }
+        });
     }
 
     protected PerMonitoringClassFields getPerMonitoringClassFields(ResourceGroupMonitoringClass monClass,
@@ -543,7 +614,12 @@ public class ResourceGroup implements AutoCloseable{
                             }
                             break;
                         case Publish:
-                            this.resourceGroupPublishLimiter.update(newQuota);
+                            // resourceGroupDelete clears the limiter before it removes the group from the map, and the
+                            // periodic quota calculation may still visit the group in between. There is nothing to
+                            // update for such a group.
+                            if (this.resourceGroupPublishLimiter != null) {
+                                this.resourceGroupPublishLimiter.update(newQuota);
+                            }
                             break;
                         case Dispatch:
                             ResourceGroupRateLimiterManager.updateDispatchRateLimiter(resourceGroupDispatchLimiter,
@@ -565,10 +641,42 @@ public class ResourceGroup implements AutoCloseable{
         }
     }
 
+    /**
+     * @return the publish rate of the limiter, or null if the group is being deleted (its limiter is already cleared)
+     */
     protected BytesAndMessagesCount getRgPublishRateLimiterValues() {
-        BytesAndMessagesCount retVal;
-        retVal = this.resourceGroupPublishLimiter.getResourceGroupPublishValues();
-        return retVal;
+        final ResourceGroupPublishLimiter publishLimiter = this.resourceGroupPublishLimiter;
+        return publishLimiter == null ? null : publishLimiter.getResourceGroupPublishValues();
+    }
+
+    // Removes the series of the static local-usage-report counter that belong to the given resource group.
+    // Called when the resource group is deleted: the counter is static, so otherwise the series would stay
+    // exported for the lifetime of the JVM.
+    static void removeLocalUsageReportMetrics(String rgName) {
+        removeSeriesOfResourceGroup(rgLocalUsageReportCount, rgName);
+    }
+
+    // Removes the per-remote-broker series of the static remote-usage counters and gauges that belong to this
+    // resource group. Called when the resource group is deleted: they are static, so otherwise the series would
+    // stay exported for the lifetime of the JVM.
+    void removeRemoteUsageMetrics() {
+        final String rgName = this.getID();
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsBytes, rgName);
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsMessages, rgName);
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsBytesGauge, rgName);
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsMessagesGauge, rgName);
+    }
+
+    // Removes the series of a counter whose first label is the name of the given resource group. The Prometheus
+    // simpleclient can't remove series by a predicate, so find the label values in a snapshot of the counter.
+    static void removeSeriesOfResourceGroup(SimpleCollector<?> counter, String rgName) {
+        for (Collector.MetricFamilySamples family : counter.collect()) {
+            for (Collector.MetricFamilySamples.Sample sample : family.samples) {
+                if (rgName.equals(sample.labelValues.get(0))) {
+                    counter.remove(sample.labelValues.toArray(new String[0]));
+                }
+            }
+        }
     }
 
     // Visibility for unit testing
@@ -712,6 +820,11 @@ public class ResourceGroup implements AutoCloseable{
 
         monitoringKeyList.forEach((key) -> updateUsageFromOtherBrokers(key, monEntity -> {
             monEntity.usageFromOtherBrokersLock.lock();
+            // The previous report of this broker, if it is still known. It is read before the entry is updated
+            // in place, so that the log below keeps the values that are being replaced.
+            PerBrokerUsageStats previousStats = monEntity.usageFromOtherBrokers.getIfPresent(broker);
+            long oldByteCount = previousStats != null ? previousStats.usedValues.bytes : -1;
+            long oldMessageCount = previousStats != null ? previousStats.usedValues.messages : -1;
             PerBrokerUsageStats usageStats = monEntity.usageFromOtherBrokers.get(broker, (__) -> {
                 PerBrokerUsageStats perBrokerUsageStats = new PerBrokerUsageStats();
                 perBrokerUsageStats.usedValues = new BytesAndMessagesCount();
@@ -756,6 +869,12 @@ public class ResourceGroup implements AutoCloseable{
                 rgRemoteUsageReportsMessagesGauge.labels(this.ruConsumer.getID(), monitoringClass, broker,
                                 remoteCluster)
                         .set(newMessageCount);
+                if (log.isDebugEnabled()) {
+                    log.debug("resourceUsageListener for RG={}: updated {} stats for broker={} "
+                                    + "with bytes={} (old ={}), messages={} (old={})",
+                            this.resourceGroupName, key.getResourceGroupMonitoringClass(), broker,
+                            newByteCount, oldByteCount, newMessageCount, oldMessageCount);
+                }
             } finally {
                 monEntity.usageFromOtherBrokersLock.unlock();
             }
@@ -889,6 +1008,13 @@ public class ResourceGroup implements AutoCloseable{
     ResourceUsageConsumer ruConsumer;
     ResourceUsagePublisher ruPublisher;
 
+    // Set by markDeleted() once the resource group has been deleted. Remote usage reports delivered afterwards are
+    // ignored: the transport manager can still hand a report to a consumer it looked up before the consumer was
+    // unregistered. A report holds the read lock while it is applied, so markDeleted() also waits for the reports
+    // that are in flight, and none of them can touch the metrics after it has returned.
+    private final ReentrantReadWriteLock deletionLock = new ReentrantReadWriteLock();
+    private boolean deleted;
+
     // The creator resource-group-service [ToDo: remove later with a strict singleton ResourceGroupService]
     ResourceGroupService rgs;
 
@@ -931,7 +1057,7 @@ public class ResourceGroup implements AutoCloseable{
 
     // Publish rate limiter for the resource group
     @Getter
-    protected ResourceGroupPublishLimiter resourceGroupPublishLimiter;
+    protected volatile ResourceGroupPublishLimiter resourceGroupPublishLimiter;
 
     @Getter
     private final ResourceGroupDispatchLimiter resourceGroupReplicationDispatchLimiter;
@@ -999,7 +1125,8 @@ public class ResourceGroup implements AutoCloseable{
 
     // Usage stats for this RG obtained from other brokers.
     protected static class PerBrokerUsageStats {
-        // Time when we last read about the <RG, broker> in resourceUsageListener; for debugging.
+        // Time when we last read about the <RG, broker> in resourceUsageListener; used to expire the entries of the
+        // brokers that stopped reporting.
         public long lastResourceUsageReadTimeMSecsSinceEpoch;
 
         // Usage stats about the <RG, broker>.

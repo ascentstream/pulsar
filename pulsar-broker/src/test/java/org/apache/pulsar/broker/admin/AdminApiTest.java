@@ -73,9 +73,11 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.loadbalance.LeaderBroker;
+import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerWrapper;
 import org.apache.pulsar.broker.loadbalance.impl.SimpleLoadManagerImpl;
 import org.apache.pulsar.broker.namespace.NamespaceEphemeralData;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.testcontext.SpyConfig;
 import org.apache.pulsar.client.admin.GetStatsOptions;
@@ -596,11 +598,11 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
 
         // wait config to be updated
         Awaitility.await().until(() -> {
-            return conf.getLoadBalancerSheddingIntervalMinutes() == 10;
+            return pulsar.getConfiguration().getLoadBalancerSheddingIntervalMinutes() == 10;
         });
 
         // verify value is updated
-        assertEquals(conf.getLoadBalancerSheddingIntervalMinutes(), 10);
+        assertEquals(pulsar.getConfiguration().getLoadBalancerSheddingIntervalMinutes(), 10);
     }
 
     @Test
@@ -699,8 +701,13 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         retryStrategically((test) -> pulsar.getConfiguration().getLoadManagerClassName()
                 .equals(SimpleLoadManagerImpl.class.getName()), 150, 5);
         assertEquals(pulsar.getConfiguration().getLoadManagerClassName(), SimpleLoadManagerImpl.class.getName());
+        // The broker replaces its load manager on an executor after updating the configuration. Wait for each
+        // replacement, so that the broker runs a SimpleLoadManagerImpl in between, and the default load manager
+        // again for the following test methods.
+        Awaitility.await().until(() -> pulsar.getLoadManager().get() instanceof SimpleLoadManagerImpl);
         admin.brokers().deleteDynamicConfiguration("loadManagerClassName");
         assertFalse(admin.brokers().getAllDynamicConfigurations().containsKey("loadManagerClassName"));
+        Awaitility.await().until(() -> pulsar.getLoadManager().get() instanceof ModularLoadManagerWrapper);
     }
 
     /**
@@ -2186,6 +2193,31 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
 
         admin.topics().deleteSubscription("persistent://prop-xyz/ns1-bundles/ds2", "my-sub");
         admin.topics().delete("persistent://prop-xyz/ns1-bundles/ds2");
+    }
+
+    @Test
+    public void testRetriedDeleteSubscriptionOfPartitionedTopicReportsBusyPartition() throws Exception {
+        final String subName = "sub-1";
+        final String topic = "persistent://prop-xyz/ns1/delete-sub-busy-partition";
+        admin.topics().createPartitionedTopic(topic, 3);
+        admin.topics().createSubscription(topic, subName, MessageId.earliest);
+
+        // only partition 1 has a connected consumer
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic + "-partition-1")
+                .subscriptionName(subName)
+                .subscribe();
+
+        // the first delete removes the subscription from the other partitions and is refused by partition 1
+        assertThrows(PreconditionFailedException.class, () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-0"), List.of());
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-1"), List.of(subName));
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-2"), List.of());
+
+        // the other partitions answer 404 now, which must not hide that partition 1 refuses the delete again
+        assertThrows(PreconditionFailedException.class, () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-1"), List.of(subName));
     }
 
     @Test
@@ -4077,6 +4109,29 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         assertThrows(NotFoundException.class, () -> admin.topics().grantPermission(topic,
                 subject, Set.of(AuthAction.produce)));
         assertThrows(NotFoundException.class, () -> admin.topics().revokePermissions(topic, subject));
+    }
+
+    @Test
+    public void testGetPermissionsWhenPoliciesAreReadOnly() throws Exception {
+        String namespace = "prop-xyz/ns1";
+        String topic = "persistent://" + namespace + "/permissions";
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.namespaces().grantPermissionOnNamespace(namespace, "role", Set.of(AuthAction.consume));
+        admin.namespaces().grantPermissionOnSubscription(namespace, "sub", Set.of("role"));
+        admin.topics().grantPermission(topic, "role", Set.of(AuthAction.produce));
+
+        var store = pulsar.getConfigurationMetadataStore();
+        store.put(NamespaceResources.POLICIES_READONLY_FLAG_PATH, new byte[0], Optional.empty()).join();
+        try {
+            assertThrows(ConflictException.class, () ->
+                    admin.namespaces().grantPermissionOnNamespace(namespace, "role", Set.of(AuthAction.produce)));
+            assertThat(admin.namespaces().getPermissions(namespace)).containsEntry("role", Set.of(AuthAction.consume));
+            assertThat(admin.namespaces().getPermissionOnSubscription(namespace)).containsEntry("sub", Set.of("role"));
+            assertThat(admin.topics().getPermissions(topic))
+                    .containsEntry("role", Set.of(AuthAction.consume, AuthAction.produce));
+        } finally {
+            store.delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH, Optional.empty()).join();
+        }
     }
 
     @Test

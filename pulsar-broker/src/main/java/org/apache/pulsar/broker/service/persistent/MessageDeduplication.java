@@ -246,10 +246,16 @@ public class MessageDeduplication {
             highestSequencedPersisted.put(k, v);
         });
         // Replay all the entries and apply all the sequence ids updates
+        final long startTimeReplayDedup = System.currentTimeMillis();
         log.info("[{}] Replaying {} entries for deduplication", topic.getName(),
                 managedCursor.getNumberOfEntries());
         return replayTask.replay(cursor, (__, buffer) -> {
             final var metadata = Commands.parseMessageMetadata(buffer);
+            // Only the last chunk advances the deduplication sequence ID.
+            if (metadata.hasNumChunksFromMsg() && metadata.getNumChunksFromMsg() > 1
+                    && metadata.hasChunkId() && metadata.getChunkId() != metadata.getNumChunksFromMsg() - 1) {
+                return;
+            }
             final var producerName = metadata.getProducerName();
             final var sequenceId = Math.max(metadata.getHighestSequenceId(), metadata.getSequenceId());
             highestSequencedPushed.put(producerName, sequenceId);
@@ -261,13 +267,15 @@ public class MessageDeduplication {
             }
             snapshotCounter = replayTask.getNumEntriesProcessed();
             if (snapshotCounter >= snapshotInterval) {
+                log.info("Taking snapshot of sequence ids map");
                 return takeSnapshot(optPosition.get());
             } else {
                 return CompletableFuture.completedFuture(null);
             }
         }).thenRun(() -> {
             status = Status.Enabled;
-            log.info("[{}] Enabled deduplication", topic.getName());
+            log.info("[{}] Enabled deduplication within {} ms", topic.getName(),
+                    System.currentTimeMillis() - startTimeReplayDedup);
         });
     }
 
@@ -283,6 +291,11 @@ public class MessageDeduplication {
     public MessageDupStatus isDuplicate(PublishContext publishContext, ByteBuf headersAndPayload) {
         setContextPropsIfRepl(publishContext, headersAndPayload);
         if (!isEnabled() || publishContext.isMarkerMessage()) {
+            return MessageDupStatus.NotDup;
+        }
+        if (publishContext.getProducerName() == null) {
+            // The sequence IDs are tracked per producer: a publish without a producer, through the REST produce API,
+            // isn't deduplicated
             return MessageDupStatus.NotDup;
         }
         if (Producer.isRemoteOrShadow(publishContext.getProducerName(), replicatorPrefix)) {
@@ -489,8 +502,12 @@ public class MessageDeduplication {
         if (!isEnabled() || publishContext.isMarkerMessage()) {
             return;
         }
-        if (publishContext.getProducerName().startsWith(replicatorPrefix)
-                && publishContext.supportsReplDedupByLidAndEid()) {
+        String producerName = publishContext.getProducerName();
+        if (producerName == null) {
+            // Not deduplicated (see isDuplicate), but the entry counts toward the snapshot interval: the snapshot moves
+            // the deduplication cursor, which bounds the replay on recovery and holds back the trimming of the ledgers
+            increaseSnapshotCounterAndTakeSnapshotIfNeeded(position);
+        } else if (producerName.startsWith(replicatorPrefix) && publishContext.supportsReplDedupByLidAndEid()) {
             recordMessagePersistedRepl(publishContext, position);
         } else {
             recordMessagePersistedNormal(publishContext, position);
@@ -681,6 +698,16 @@ public class MessageDeduplication {
         }
         Position position = managedLedger.getLastConfirmedEntry();
         if (position == null) {
+            return;
+        }
+        // Don't snapshot while a non-marker write is still in flight: the last confirmed entry can already cover
+        // an entry whose sequence id recordMessagePersisted has not run for yet. Snapshotting at it would store a
+        // map that misses that sequence id, so a resend of it would not be recognised as a duplicate after
+        // recovery. Marker writes are excluded: they never record a sequence id, so a pending marker cannot
+        // create this window, and waiting for it would only delay cursor progress. The entry-count snapshot
+        // path is unaffected, so the cursor still advances on busy topics.
+        if (topic.getPendingNonMarkerWriteOps().get() > 0) {
+            log.debug("Skipping deduplication snapshot while non-marker writes are pending");
             return;
         }
         Position markDeletedPosition = managedCursor.getMarkDeletedPosition();

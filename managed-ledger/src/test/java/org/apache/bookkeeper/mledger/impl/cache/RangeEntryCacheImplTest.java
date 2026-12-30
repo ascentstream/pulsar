@@ -49,6 +49,7 @@ import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.client.api.ReadHandle;
+import org.apache.bookkeeper.client.impl.LedgerEntriesImpl;
 import org.apache.bookkeeper.client.impl.LedgerEntryImpl;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
@@ -157,8 +158,113 @@ public class RangeEntryCacheImplTest {
     }
 
     private RangeEntryCacheImpl createRangeEntryCache(boolean copyEntries) {
-        return new RangeEntryCacheImpl(mockEntryCacheManager, mockManagedLedger, copyEntries,
+        when(mockEntryCacheManager.isCopyEntriesInCache()).thenReturn(copyEntries);
+        return new RangeEntryCacheImpl(mockEntryCacheManager, mockManagedLedger,
                 mockRangeCacheRemovalQueue, EntryLengthFunction.DEFAULT, pendingReadsManager);
+    }
+
+    @Test
+    public void shouldCopyEntriesInsertedAfterCopyModeIsEnabled() {
+        ByteBuf retainedData = Unpooled.buffer().writeByte(1);
+        EntryImpl retainedEntry = EntryImpl.create(1, 0, retainedData);
+        retainedData.release();
+        assertThat(rangeEntryCache.insert(retainedEntry)).isTrue();
+        retainedEntry.release();
+        assertThat(retainedData.refCnt()).isOne();
+
+        when(mockEntryCacheManager.isCopyEntriesInCache()).thenReturn(true);
+        ByteBuf copiedData = Unpooled.buffer().writeByte(2);
+        EntryImpl copiedEntry = EntryImpl.create(1, 1, copiedData);
+        copiedData.release();
+        assertThat(rangeEntryCache.insert(copiedEntry)).isTrue();
+        copiedEntry.release();
+        assertThat(copiedData.refCnt()).isZero();
+
+        rangeEntryCache.clear();
+        assertThat(retainedData.refCnt()).isZero();
+    }
+
+    @Test
+    public void shouldClearOnlySharedPublishEntriesAndPreserveRetainedReaders() {
+        when(mockEntryCacheManager.isMarkSharedPublishEntries()).thenReturn(true);
+        for (int i = 0; i < 3; i++) {
+            ByteBuf data = Unpooled.buffer().writeByte(i);
+            EntryImpl source = EntryImpl.create(7, i, data);
+            data.release();
+            try {
+                if (i == 1) {
+                    assertThat(rangeEntryCache.insert(List.of(source), false)).isOne();
+                } else {
+                    when(mockEntryCacheManager.isCopyEntriesInCache()).thenReturn(i == 2);
+                    assertThat(rangeEntryCache.insert(source)).isTrue();
+                }
+            } finally {
+                source.release();
+            }
+        }
+        var cache = rangeEntryCache.getEntries();
+        var retained = cache.get(PositionFactory.create(7, 0));
+        try {
+            rangeEntryCache.clearSharedPublishEntries();
+            rangeEntryCache.clearSharedPublishEntries();
+            assertThat(cache.getSize()).isEqualTo(2);
+            assertThat(cache.exists(PositionFactory.create(7, 0))).isFalse();
+            assertThat(cache.exists(PositionFactory.create(7, 1))).isTrue();
+            assertThat(cache.exists(PositionFactory.create(7, 2))).isTrue();
+            assertThat(retained.getDataBuffer().readByte()).isZero();
+            verify(mockEntryCacheManager).entriesRemoved(1L, 1);
+        } finally {
+            retained.release();
+            rangeEntryCache.clear();
+        }
+    }
+
+    @Test
+    public void shouldCopyBatchEntriesWhenCopyModeIsEnabled() {
+        when(mockEntryCacheManager.isCopyEntriesInCache()).thenReturn(true);
+        ByteBuf source = Unpooled.directBuffer(128).writeInt(42);
+        EntryImpl entry = EntryImpl.create(1, 0, source);
+        source.release();
+        try {
+            try {
+                assertThat(rangeEntryCache.insert(List.of(entry), false)).isOne();
+            } finally {
+                entry.release();
+            }
+            assertThat(source.refCnt()).isZero();
+            assertThat(rangeEntryCache.getSize()).isEqualTo(Integer.BYTES);
+        } finally {
+            rangeEntryCache.clear();
+        }
+    }
+
+    @Test
+    public void shouldUseUpdatedCopyModeWhenStorageReadCompletes() {
+        when(mockManagedLedger.getExecutor()).thenReturn(mock(ExecutorService.class));
+        when(mockManagedLedger.getOptionalLedgerInfo(1L)).thenReturn(Optional.empty());
+        ByteBuf source = Unpooled.directBuffer(128).writeInt(42);
+        LedgerEntries ledgerEntries = LedgerEntriesImpl.create(new ArrayList<>(List.of(
+                LedgerEntryImpl.create(1, 0, Integer.BYTES, source))));
+        CompletableFuture<LedgerEntries> storageRead = new CompletableFuture<>();
+        when(lh.readAsync(0, 0)).thenReturn(storageRead);
+        CompletableFuture<List<Entry>> result = rangeEntryCache.readFromStorage(lh, 0, 0, NO_MAX_SIZE_LIMIT,
+                expectedReadCount);
+        try {
+            when(mockEntryCacheManager.isCopyEntriesInCache()).thenReturn(true);
+            storageRead.complete(ledgerEntries);
+            assertThat(result).isCompleted();
+            List<Entry> readEntries = result.getNow(null);
+            try {
+                assertThat(readEntries).hasSize(1);
+            } finally {
+                readEntries.forEach(Entry::release);
+            }
+            assertThat(rangeEntryCache.getSize()).isEqualTo(Integer.BYTES);
+            // Check while the cached entry is still alive; clearing the cache would also free an uncopied source.
+            assertThat(source.refCnt()).isZero();
+        } finally {
+            rangeEntryCache.clear();
+        }
     }
 
     private static ByteBuf serializeMessage(String producerName) {
@@ -280,7 +386,7 @@ public class RangeEntryCacheImplTest {
     public void testBatchInsertSkipsCachedEntriesBeforeCopyingThem() {
         // records the entries that the cache prepares for an insert: it computes their length before copying them
         List<Long> prepared = new ArrayList<>();
-        rangeEntryCache = new RangeEntryCacheImpl(mockEntryCacheManager, mockManagedLedger, false,
+        rangeEntryCache = new RangeEntryCacheImpl(mockEntryCacheManager, mockManagedLedger,
                 mockRangeCacheRemovalQueue, (ml, entry) -> {
                     prepared.add(entry.getEntryId());
                     return entry.getLength();
@@ -787,7 +893,7 @@ public class RangeEntryCacheImplTest {
             return Optional.of(handle);
         }).when(inflightReadsLimiter).acquire(anyLong(), any());
 
-        RangeEntryCacheImpl cache = new RangeEntryCacheImpl(mockEntryCacheManager, mockManagedLedger, false,
+        RangeEntryCacheImpl cache = new RangeEntryCacheImpl(mockEntryCacheManager, mockManagedLedger,
                 mockRangeCacheRemovalQueue, EntryLengthFunction.DEFAULT, mock(PendingReadsManager.class));
 
         ReadHandle readHandle = mock(ReadHandle.class);
@@ -848,7 +954,7 @@ public class RangeEntryCacheImplTest {
             return Optional.of(handle);
         }).when(inflightReadsLimiter).acquire(anyLong(), any());
 
-        RangeEntryCacheImpl cache = new RangeEntryCacheImpl(mockEntryCacheManager, mockManagedLedger, false,
+        RangeEntryCacheImpl cache = new RangeEntryCacheImpl(mockEntryCacheManager, mockManagedLedger,
                 mockRangeCacheRemovalQueue, EntryLengthFunction.DEFAULT, mock(PendingReadsManager.class));
 
         // Use LedgerHandle mock so batch read path is taken
